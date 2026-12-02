@@ -876,7 +876,7 @@ class LocalApiServer {
         ? Object.assign(body.slice(), query)
         : { ...query, ...(body && typeof body === 'object' ? body : {}) };
 
-      const result = await this.route(method, pathname, input, req);
+      const result = await this.route(method, pathname, input, req, res);
       if (result === undefined) return sendJson(res, 404, fail('not found', 404), origin);
       return sendJson(res, 200, result, origin);
     } catch (error) {
@@ -885,7 +885,7 @@ class LocalApiServer {
     }
   }
 
-  async route(method, pathname, input, req = null) {
+  async route(method, pathname, input, req = null, res = null) {
     // health / version
     if (pathname === '/' || pathname === '/status') {
       return ok({
@@ -1278,8 +1278,9 @@ class LocalApiServer {
       const id = firstString(input, ['profile_id', 'profileId', 'user_id', 'userId', 'id']);
       if (!id) return fail('profile id required');
       const text = input?.text !== undefined ? String(input.text) : (input?.content !== undefined ? String(input.content) : '');
-      if (text.length > 5000) return fail('text exceeds maximum allowed length of 5000 characters', 400);
-      const target = input?.target ?? input?.targetDescription ?? input?.selector ?? null;
+      if (Array.from(text).length > 5000) return fail('text exceeds maximum allowed length of 5000 characters', 400);
+      const rawTarget = input?.target ?? input?.targetDescription ?? null;
+      const rawSelector = typeof input?.selector === 'string' && input.selector.trim() ? input.selector : null;
 
       const options = input?.options && typeof input.options === 'object' ? input.options : {};
       const speed = input?.speed ?? input?.profileSpeed ?? input?.typingSpeed ?? options.speed ?? options.profileSpeed ?? options.typingSpeed ?? 'medium';
@@ -1287,30 +1288,48 @@ class LocalApiServer {
         ? Boolean(input?.clear || input?.isClear)
         : Boolean(options.clear || options.isClear);
       const sensitive = Boolean(input?.sensitive || input?.isPassword || input?.password || options.sensitive || options.isPassword || options.password);
-      const typoRate = input?.typoRate !== undefined
-        ? Number(input.typoRate)
-        : (options.typoRate !== undefined ? Number(options.typoRate) : undefined);
+      const typoRaw = input?.typoRate !== undefined ? input.typoRate : options.typoRate;
+      let typoRate;
+      if (typoRaw !== undefined) {
+        const n = (typeof typoRaw === 'number' || (typeof typoRaw === 'string' && typoRaw.trim() !== '')) ? Number(typoRaw) : NaN;
+        if (!Number.isFinite(n) || n < 0 || n > 100) {
+          return fail('typoRate must be a finite number between 0 and 100', 400);
+        }
+        typoRate = n;
+      }
       const delayRange = Array.isArray(input?.delayRange)
         ? input.delayRange
         : (Array.isArray(options.delayRange) ? options.delayRange : undefined);
 
+      // target (tab id / ws url / object) and selector are combined: the tab
+      // comes from target, the field to focus from selector.
+      let target = null;
+      if (rawTarget && typeof rawTarget === 'object') {
+        target = rawSelector && !rawTarget.selector ? { ...rawTarget, selector: rawSelector } : rawTarget;
+      } else if (typeof rawTarget === 'string' && rawTarget.trim()) {
+        target = rawSelector ? { targetId: rawTarget.trim(), selector: rawSelector, clear } : rawTarget;
+      } else {
+        target = rawSelector;
+      }
+
       const ac = new AbortController();
-      let resEnded = false;
       const onClose = () => {
-        if (!resEnded) {
-          ac.abort();
-        }
+        if (!res || !res.writableEnded) ac.abort();
       };
-      if (req && typeof req.on === 'function') {
-        req.on('close', onClose);
-      }
-      if (input?.signal && typeof input.signal.addEventListener === 'function') {
-        if (input.signal.aborted) ac.abort();
-        else input.signal.addEventListener('abort', () => ac.abort(), { once: true });
-      }
-      if (options?.signal && typeof options.signal.addEventListener === 'function') {
-        if (options.signal.aborted) ac.abort();
-        else options.signal.addEventListener('abort', () => ac.abort(), { once: true });
+      // The request body is already consumed by the time we get here, so the
+      // reliable disconnect signal is the response socket closing early.
+      if (res && typeof res.on === 'function') res.on('close', onClose);
+      if (req && typeof req.on === 'function') req.on('close', onClose);
+      const linked = [];
+      for (const sig of [input?.signal, options?.signal]) {
+        if (sig && typeof sig.addEventListener === 'function') {
+          if (sig.aborted) ac.abort();
+          else {
+            const fn = () => ac.abort();
+            sig.addEventListener('abort', fn, { once: true });
+            linked.push([sig, fn]);
+          }
+        }
       }
 
       const mergedOptions = {
@@ -1323,29 +1342,24 @@ class LocalApiServer {
         ...(delayRange !== undefined ? { delayRange } : {}),
       };
 
-      if (!this.typingQueues) this.typingQueues = new Map();
-      const prev = this.typingQueues.get(id) || Promise.resolve();
-      let release;
-      const lock = new Promise((resolve) => { release = resolve; });
-      this.typingQueues.set(id, lock);
+      const run = async () => {
+        if (ac.signal.aborted) throw new Error('human typing aborted: client disconnected');
+        return this.engine.dispatchHumanTyping(id, target, text, mergedOptions);
+      };
 
       try {
-        await prev;
-        const result = await this.engine.dispatchHumanTyping(id, target, text, mergedOptions);
+        const result = typeof this.engine.withTypingLock === 'function'
+          ? await this.engine.withTypingLock(id, run)
+          : await run();
         return ok(result);
       } catch (error) {
         const msg = String(error?.message || error || 'human typing failed');
         const status = /not found/i.test(msg) ? 404 : (/not running|unavailable|required/i.test(msg) ? 400 : 500);
         return fail(msg, status);
       } finally {
-        resEnded = true;
-        if (req && typeof req.removeListener === 'function') {
-          req.removeListener('close', onClose);
-        }
-        release();
-        if (this.typingQueues.get(id) === lock) {
-          this.typingQueues.delete(id);
-        }
+        if (res && typeof res.removeListener === 'function') res.removeListener('close', onClose);
+        if (req && typeof req.removeListener === 'function') req.removeListener('close', onClose);
+        for (const [sig, fn] of linked) sig.removeEventListener('abort', fn);
       }
     }
 

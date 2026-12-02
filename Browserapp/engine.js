@@ -8016,6 +8016,28 @@ class BrowserEngine {
     if (item?.cookieRobot) return item.cookieRobot.getStatus();
     return { running: false, profileId: safeId };
   }
+  /**
+   * Per-profile typing lock shared by the Local API and RPA type steps so
+   * keystrokes from different callers never interleave on one profile.
+   * `fn` runs only after every earlier holder of the same profile id settles.
+   */
+  async withTypingLock(profileId, fn) {
+    if (!this._typingLocks) this._typingLocks = new Map();
+    const key = String(profileId);
+    const prev = this._typingLocks.get(key) || Promise.resolve();
+    let release;
+    const lock = new Promise((resolve) => { release = resolve; });
+    const tail = prev.then(() => lock);
+    this._typingLocks.set(key, tail);
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      release();
+      if (this._typingLocks.get(key) === tail) this._typingLocks.delete(key);
+    }
+  }
+
   async dispatchHumanTyping(profileId, targetDescription, text, options = {}) {
     const id = String(profileId || '').trim();
     if (!id) throw new Error('profileId is required');

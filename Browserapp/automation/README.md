@@ -158,7 +158,36 @@ curl -s -X POST "http://127.0.0.1:${PORT}/api/rpa/run" \
       {"type":"type","selector":"input","text":"hello","human":true}
     ]
   }'
+
+# 拟人输入（支持 /human-typing、/api/human-typing、/api/v1/browser/human-typing）
+curl -s -X POST "http://127.0.0.1:${PORT}/human-typing" \
+  -H 'api-key: YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "profile_id":"demo-001",
+    "selector":"#username",
+    "text":"alice@example.com",
+    "speed":"medium",
+    "clear":true
+  }'
 ```
+
+### 拟人输入参数说明
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `profile_id` / `user_id` | `string` | 目标浏览器环境 ID（必填） |
+| `selector` | `string` | DOM 选择器（可选，支持 Shadow DOM），用于聚焦要输入的元素 |
+| `target` | `string` / `object` | 目标标签页 ID 或 WebSocket URL；也可传对象 `{targetId, selector, clear}`。可与 `selector` 同时使用（在指定标签页内聚焦该选择器；标签页不属于该环境会报错）。`selector` 与 `target` 都省略时，作用于第一个页面标签页中当前聚焦的元素 |
+| `text` | `string` | 待输入的文本内容（上限 5000 个字符，按 Unicode 码点计数） |
+| `speed` | `string` | 拟人打字速度档位：`fast`（快）、`medium`（中，默认）、`slow`（慢） |
+| `clear` | `boolean` | 输入前是否清空已有内容。指定 `selector` 时通过 DOM 清空 value 并派发 `input`/`change` 事件；未指定 `selector` 时对聚焦元素发送 Cmd+A（macOS）/ Ctrl+A（Windows/Linux）全选加 Backspace |
+| `sensitive` | `boolean` | 是否为密码等敏感数据。密码输入框会被自动识别；启用时事件与日志中的输入内容掩码脱敏为 `*`，绝不输出明文 |
+| `typoRate` | `number` | 拟人错字率，取值 0-100（百分比），引入笔误并自动退格纠正；非有限数字或超出范围时返回错误（响应体 `code` 为 `400`）。省略时按速度档位默认：`fast` 1.5、`medium` 2.5、`slow` 3.0（即默认开启少量笔误，传 `0` 可关闭） |
+| `delayRange` | `[number, number]` | 按键间隔范围 `[最小, 最大]`（毫秒），会被限制在 10-10000 之间；省略时使用速度档位默认值 |
+| `options` | `object` | 可选嵌套配置对象，顶层字段缺失时回退读取 |
+
+> 注：该端点仅支持 `POST` 请求（`GET` 请求将返回 HTTP 405 Method Not Allowed）。客户端断开连接会中断正在进行或仍在排队的输入。同一环境的输入会串行执行，并与 RPA 的输入步骤共用同一把锁，防止按键交错。
 
 ## MCP
 

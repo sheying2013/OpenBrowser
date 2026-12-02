@@ -676,14 +676,7 @@ class RpaEngine {
       const signal = ctx?.signal || ctx?.options?.signal;
 
       const queueKey = String(ctx?.activeProfileId || ctx?.task?.profile_id || port);
-      if (!this.typingQueues) this.typingQueues = new Map();
-      const prev = this.typingQueues.get(queueKey) || Promise.resolve();
-      let releaseQueue;
-      const lock = new Promise((resolve) => { releaseQueue = resolve; });
-      this.typingQueues.set(queueKey, lock);
-
-      try {
-        await prev;
+      const runTyping = async () => {
         if (clear && !selector) await cdp.clearFocused(port).catch(() => {});
         if (selector) {
           try {
@@ -738,10 +731,23 @@ class RpaEngine {
             ...(signal ? { signal } : {}),
           });
         }
-      } finally {
-        releaseQueue();
-        if (this.typingQueues.get(queueKey) === lock) {
-          this.typingQueues.delete(queueKey);
+      };
+      // Share the engine-level per-profile lock with the Local API so both
+      // callers serialize; fall back to a local map when the engine lacks it.
+      if (this.engine && typeof this.engine.withTypingLock === 'function') {
+        await this.engine.withTypingLock(queueKey, runTyping);
+      } else {
+        if (!this.typingQueues) this.typingQueues = new Map();
+        const prev = this.typingQueues.get(queueKey) || Promise.resolve();
+        let releaseQueue;
+        const lock = new Promise((resolve) => { releaseQueue = resolve; });
+        this.typingQueues.set(queueKey, lock);
+        try {
+          await prev;
+          await runTyping();
+        } finally {
+          releaseQueue();
+          if (this.typingQueues.get(queueKey) === lock) this.typingQueues.delete(queueKey);
         }
       }
       return;

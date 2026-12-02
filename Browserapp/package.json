@@ -111,6 +111,7 @@
     "selftest:startupbarrier": "node automation/startup-consistency-and-barrier-selftest.js",
     "selftest:humantyping": "node automation/human-typing-selftest.js",
     "selftest:newtabresume": "node automation/new-tab-resume-first-e2e-selftest.js",
+    "selftest:humantypingapi": "node automation/human-typing-api-selftest.js",
     "selftest:typing": "node automation/human-typing-selftest.js",
     "selftest:crx": "node automation/crx-reader-selftest.js",
     "selftest:queue": "node automation/task-queue-selftest.js",
