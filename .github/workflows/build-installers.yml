@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to create, for example v1.0.31'
+        description: 'Release tag to create, for example v1.0.32'
         required: true
-        default: 'v1.0.31'
+        default: 'v1.0.32'
       prerelease:
         description: 'Mark the GitHub Release as a prerelease'
         required: false
@@ -38,15 +38,13 @@ env:
   OPENBROWSER_PACKAGE_VARIANT: with-kernel
   OPENBROWSER_BUNDLE_KERNEL: 'true'
   RELEASE_NOTES: |
-    ## OpenBrowser **v1.0.31**
+    ## OpenBrowser **v1.0.32**
 
     ### 中文
-    - 统一默认主题明暗配色，修复输入框、同步按钮和弹窗混色。
-    - 补充控件状态与主题切换回归检查。
+    - 修复移动设备指纹的屏幕/DPR交付，并统一系统、UA 与 Client Hints。
 
     ### English
-    - Unify default light/dark colors across forms, sync controls and dialogs.
-    - Add regression checks for control states and theme switching.
+    - Fix mobile screen/DPR delivery and align OS, UA and Client Hints.
 
 jobs:
   ensure-release:
