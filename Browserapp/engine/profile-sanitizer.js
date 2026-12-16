@@ -73,6 +73,10 @@ function sanitizeProfile(value) {
       return Number.isFinite(n) && n > 0 ? Math.min(5, Math.max(0.5, Math.round(n * 100) / 100)) : null;
     })(),
     userAgent: String(value.userAgent || "").replace(/[\r\n]/g, " ").slice(0, 1000),
+    chromeMajor: (() => {
+      const n = Number(value.chromeMajor);
+      return Number.isInteger(n) && n >= 100 && n <= 200 ? n : null;
+    })(),
     cookies: String(value.cookies || "").slice(0, 500000),
     note: String(value.note || "").slice(0, 2000),
     exitIp: String(value.exitIp || "").slice(0, 80),

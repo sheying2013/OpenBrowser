@@ -1220,7 +1220,8 @@ function webglPresetsForOs(os, options = {}) {
   let list = WEBGL_PRESETS.windows;
   // "macos" is the x86 Chrome build (Intel Mac); "macos_arm" is the Apple Silicon build.
   // Mixing the two pools is a contradiction detectors score directly.
-  if (options.legacy && (os === 'macos' || os === 'macos_arm')) list = LEGACY_MACOS_WEBGL_PRESETS;
+  if (options.legacy && os === 'macos') list = LEGACY_MACOS_WEBGL_PRESETS.filter((item) => !/ANGLE Metal Renderer: Apple M[1-9]/.test(item.renderer));
+  else if (options.legacy && os === 'macos_arm') list = LEGACY_MACOS_WEBGL_PRESETS.filter((item) => /ANGLE Metal Renderer: Apple M[1-9]/.test(item.renderer));
   else if (os === 'macos') list = WEBGL_PRESETS.macos_intel;
   else if (os === 'macos_arm') list = WEBGL_PRESETS.macos_apple;
   else if (os === 'linux') list = WEBGL_PRESETS.linux;
@@ -1579,12 +1580,78 @@ function buildFingerprint(profile = {}, options = {}) {
   // --- User-Agent + Client Hints ---
   // Custom profile.userAgent wins; otherwise deterministic seeded UA.
   // clientHints / privacy.fingerprint.clientHints feed UserAgentMetadata.
-  const uaOverride = String(fpIn.userAgent || profile.userAgent || '').trim();
-  const clientHintsIn = (fpIn.clientHints && typeof fpIn.clientHints === 'object')
+  const profileUaOverride = String(profile.userAgent || '').trim();
+  const savedUaOverride = String(fpIn.userAgent || '').trim();
+  const savedClientHints = (fpIn.clientHints && typeof fpIn.clientHints === 'object')
     ? fpIn.clientHints
     : (privacy.clientHints && typeof privacy.clientHints === 'object' ? privacy.clientHints
       : (profile.clientHints && typeof profile.clientHints === 'object' ? profile.clientHints : {}));
+  const normalizeOsKey = (value) => {
+    const v = String(value || '').toLowerCase().trim();
+    if (v === 'win' || v === 'win32' || v === 'win64' || v.startsWith('windows')) return 'windows';
+    if (v === 'mac' || v === 'darwin' || v === 'osx' || v === 'macos') return 'macos';
+    if (v === 'macos_arm' || v === 'mac_arm') return 'macos_arm';
+    if (v === 'iphone' || v === 'ipad' || v === 'ipod' || v === 'ios') return 'ios';
+    if (v === 'android') return 'android';
+    if (v.startsWith('linux')) return 'linux';
+    return v;
+  };
+  const selectedProfileOs = normalizeOsKey(profile.os);
+  const savedFingerprintOs = normalizeOsKey(fpIn.os || savedClientHints.os);
+  const sameOsFamily = (a, b) => a === b || (['macos', 'macos_arm'].includes(a) && ['macos', 'macos_arm'].includes(b));
+  const sameSavedOsFamily = sameOsFamily(savedFingerprintOs, selectedProfileOs);
   const kernelMajor = Number(String(profile.kernelVersion || options.kernelVersion || '').match(/^\d+/)?.[0]) || 0;
+  const savedUaOs = savedUaOverride ? normalizeOsKey(parseOsFromUa(savedUaOverride)) : '';
+  const savedUaMatchesProfile = !selectedProfileOs || !savedUaOs || sameOsFamily(savedUaOs, selectedProfileOs);
+  const uaOverrideOs = profileUaOverride ? normalizeOsKey(parseOsFromUa(profileUaOverride)) : savedUaOs;
+  const savedUaChromeMajor = Number(String(savedUaOverride).match(/(?:Chrome|CriOS)\/(\d+)/i)?.[1]) || 0;
+  const explicitChromeMajor = Number(profile.chromeMajor || fpIn.chromeMajor) || 0;
+  const uaOverrideVersionConflicts = !profileUaOverride && selectedProfileOs && savedUaChromeMajor
+    && explicitChromeMajor && savedUaChromeMajor !== explicitChromeMajor;
+  const uaOverride = profileUaOverride || (savedUaMatchesProfile && !uaOverrideVersionConflicts ? savedUaOverride : '');
+  const savedIdentityMatchesProfile = (!savedFingerprintOs || !selectedProfileOs || sameSavedOsFamily
+    || (profileUaOverride && uaOverrideOs && savedFingerprintOs === uaOverrideOs)) && savedUaMatchesProfile && !uaOverrideVersionConflicts;
+  const savedFpPlatformOs = normalizeOsKey(fpIn.platform);
+  const savedClientHintsOs = normalizeOsKey(savedClientHints.os || savedClientHints.platform);
+  const savedClientHintsPlatformOs = normalizeOsKey(savedClientHints.platform);
+  const savedClientHintsPlatform = normalizeOsKey(savedClientHints.platform);
+  const savedClientHintsArchitecture = String(savedClientHints.architecture || '').toLowerCase();
+  const profileArchitectureMismatch = ['macos', 'macos_arm'].includes(selectedProfileOs)
+    && savedClientHintsArchitecture
+    && ((selectedProfileOs === 'macos_arm') !== (savedClientHintsArchitecture === 'arm'));
+  const profileMobileMismatch = ['windows', 'macos', 'macos_arm', 'linux'].includes(selectedProfileOs)
+    && savedClientHints.mobile === true;
+  const conflictingSavedOs = (savedFingerprintOs && selectedProfileOs && !sameOsFamily(savedFingerprintOs, selectedProfileOs)
+    || savedFpPlatformOs && selectedProfileOs && !sameOsFamily(savedFpPlatformOs, selectedProfileOs)
+    || savedClientHintsPlatformOs && selectedProfileOs && !sameOsFamily(savedClientHintsPlatformOs, selectedProfileOs)
+    || savedUaOs && selectedProfileOs && !sameOsFamily(savedUaOs, selectedProfileOs)
+    || savedUaOs && selectedProfileOs && sameOsFamily(savedUaOs, selectedProfileOs) && savedClientHintsOs && !sameOsFamily(savedClientHintsOs, savedUaOs)
+    || profileArchitectureMismatch || profileMobileMismatch
+    || savedUaOs && savedClientHintsOs && !sameOsFamily(savedUaOs, savedClientHintsOs)
+    || savedUaOs && selectedProfileOs && sameOsFamily(savedUaOs, selectedProfileOs) && savedClientHintsOs && !sameOsFamily(savedClientHintsOs, savedUaOs))
+    && !(profileUaOverride && uaOverrideOs && sameOsFamily(uaOverrideOs, selectedProfileOs));
+  const selectedChromeMajor = explicitChromeMajor || Number(savedClientHints.chromeMajor
+    || String(savedClientHints.ua_full_version || savedClientHints.fullVersion || '').match(/^(\d+)/)?.[1]) || 0;
+  const savedBrandMajor = [
+    ...(Array.isArray(savedClientHints.brands) ? savedClientHints.brands : []),
+    ...(Array.isArray(savedClientHints.fullVersionList) ? savedClientHints.fullVersionList : []),
+  ].find((item) => /^(Chromium|Google Chrome)$/.test(String(item?.brand || '')))?.version;
+  const savedChromeMajor = Number(fpIn.chromeMajor || savedClientHints.chromeMajor || savedUaChromeMajor
+    || String(fpIn.ua_full_version || fpIn.fullVersion || savedClientHints.ua_full_version || savedClientHints.fullVersion || savedBrandMajor || '').match(/^(\d+)/)?.[1]) || 0;
+  const conflictingSavedVersion = selectedChromeMajor && savedChromeMajor && selectedChromeMajor !== savedChromeMajor;
+  const clientHintsIn = Object.fromEntries(Object.entries(savedClientHints).filter(([key]) => {
+    const osIdentityKeys = ['os', 'platform', 'platform_version', 'platformVersion', 'architecture', 'bitness', 'model', 'mobile', 'wow64'];
+    const versionIdentityKeys = ['chromeMajor', 'ua_full_version', 'uaFullVersion', 'fullVersion', 'brands', 'fullVersionList'];
+    return !(conflictingSavedOs && osIdentityKeys.includes(key))
+      && !(conflictingSavedVersion && versionIdentityKeys.includes(key));
+  }));
+  if (conflictingSavedVersion) {
+    for (const key of ['chromeMajor', 'ua_full_version', 'uaFullVersion', 'fullVersion', 'brands', 'fullVersionList']) {
+      delete clientHintsIn[key];
+    }
+  }
+  const savedIdentityMatchesProfileWithVersion = savedIdentityMatchesProfile && !conflictingSavedVersion;
+  const configuredChromeMajor = Number(profile.chromeMajor || fpIn.chromeMajor || clientHintsIn.chromeMajor) || 0;
   let uaProfile;
   if (uaOverride) {
     const osFromUa = parseOsFromUa(uaOverride);
@@ -1605,55 +1672,58 @@ function buildFingerprint(profile = {}, options = {}) {
     }
     // buildUaProfile keys OS_PRESETS with exact lowercase ids; profile records may carry
     // aliases ("iOS", "Mac", "Win11") that would otherwise fall through to the host OS.
-    const normalizeOsKey = (value) => {
-      const v = String(value || '').toLowerCase().trim();
-      if (v === 'win' || v === 'win32' || v === 'win64' || v.startsWith('windows')) return 'windows';
-      if (v === 'mac' || v === 'darwin' || v === 'osx') return 'macos';
-      if (v === 'macos_arm' || v === 'mac_arm') return 'macos_arm';
-      if (v === 'iphone' || v === 'ipad' || v === 'ipod') return 'ios';
-      return v;
-    };
+    const customUaOs = normalizeOsKey(osFromUa);
+    const selectedUaOs = selectedProfileOs === customUaOs
+      || (['macos', 'macos_arm'].includes(selectedProfileOs) && ['macos', 'macos_arm'].includes(customUaOs))
+      ? selectedProfileOs
+      : customUaOs;
     uaProfile = buildUaProfile({
       userAgent: uaOverride,
-      // profile.os participates so a saved "macos_arm" profile keeps its Apple Silicon
-      // identity (preset pins architecture=arm) even when it also pins a custom UA string.
-      os: normalizeOsKey(fpIn.os || clientHintsIn.os || profile.os) || osFromUa,
-      chromeMajor: Number(fpIn.chromeMajor || clientHintsIn.chromeMajor) || undefined,
-      chromeFull: fpIn.ua_full_version || clientHintsIn.ua_full_version || fpIn.fullVersion,
-      platform: fpIn.platform,
-      architecture: clientHintsIn.architecture || fpIn.architecture,
-      platform_version: clientHintsIn.platform_version || fpIn.platformVersion,
-      model: clientHintsIn.model,
-      mobile: clientHintsIn.mobile,
-      wow64: clientHintsIn.wow64,
-      bitness: clientHintsIn.bitness,
-      ua_full_version: clientHintsIn.ua_full_version || fpIn.ua_full_version,
+      // Preserve the full UA's platform when it conflicts with the profile selector.
+      os: selectedProfileOs || (selectedUaOs || normalizeOsKey(fpIn.os || clientHintsIn.os) || osFromUa),
+      chromeMajor: conflictingSavedVersion ? undefined : Number(fpIn.chromeMajor || clientHintsIn.chromeMajor) || undefined,
+      chromeFull: (savedIdentityMatchesProfileWithVersion && (fpIn.ua_full_version || clientHintsIn.ua_full_version || fpIn.fullVersion)) || undefined,
+      platform: conflictingSavedOs || conflictingSavedVersion ? undefined : (savedIdentityMatchesProfile ? fpIn.platform : undefined),
+      architecture: !conflictingSavedOs && !conflictingSavedVersion ? (clientHintsIn.architecture || (savedIdentityMatchesProfile ? fpIn.architecture : undefined)) : undefined,
+      platform_version: !conflictingSavedOs && !conflictingSavedVersion ? (clientHintsIn.platform_version || (savedIdentityMatchesProfile ? fpIn.platformVersion : undefined)) : undefined,
+      model: conflictingSavedOs ? undefined : clientHintsIn.model,
+      mobile: conflictingSavedOs ? undefined : clientHintsIn.mobile,
+      wow64: conflictingSavedOs ? undefined : clientHintsIn.wow64,
+      bitness: conflictingSavedOs ? undefined : clientHintsIn.bitness,
+      ua_full_version: savedIdentityMatchesProfileWithVersion ? (clientHintsIn.ua_full_version || fpIn.ua_full_version) : undefined,
     });
   } else {
-    const desktopRequested = [fpIn.os, clientHintsIn.os, profile.os]
-      .map((value) => String(value || "").toLowerCase().trim())
-      .map((value) => {
-        if (value === "win" || value === "win32" || value === "win64") return "windows";
-        if (value === "mac" || value === "darwin" || value === "osx") return "macos";
-        if (value === "macos_arm" || value === "mac_arm") return "macos_arm";
-        return value;
-      })
-      .find((value) => value === "windows" || value === "macos" || value === "macos_arm" || value === "linux");
+    const desktopRequested = [selectedProfileOs, normalizeOsKey(fpIn.os || clientHintsIn.os)]
+      .find((value) => value === 'windows' || value === 'macos' || value === 'macos_arm' || value === 'linux');
     uaProfile = randomUaForSeed(u32(seed, 44), {
-      majors: kernelMajor ? [kernelMajor] : undefined,
-      // The UA is the source of truth for every OS-facing fingerprint surface.
-      // macos_arm goes through as-is: OS_PRESETS.macos_arm emits the same MacIntel UA token
-      // but pins Client Hints architecture=arm, which downstream persona/WebGL pools key on.
+      majors: configuredChromeMajor ? [configuredChromeMajor] : (kernelMajor ? [kernelMajor] : undefined),
+      // The selected profile OS owns generated identity; matching saved Client Hints remain usable.
       osList: desktopRequested ? [desktopRequested] : ['windows', 'windows', 'macos', 'linux'],
     });
+    // randomUaForSeed can tag a "macos" draw with "arm", which would flip the profile onto the
+    // Apple Silicon side despite its declared x86 OS. The declared macOS side owns the CPU
+    // architecture, so the WebGL pool split stays coherent (W2).
+    if (desktopRequested === 'macos' || desktopRequested === 'macos_arm') {
+      const requestedArchitecture = desktopRequested === 'macos_arm' ? 'arm' : 'x86';
+      if (String(uaProfile?.metadata?.architecture || '').toLowerCase() !== requestedArchitecture) {
+        uaProfile = buildUaProfile({
+          userAgent: uaProfile.userAgent,
+          os: desktopRequested,
+          chromeMajor: uaProfile.chromeMajor,
+          chromeFull: uaProfile.chromeFull,
+          ua_full_version: uaProfile.chromeFull,
+          architecture: requestedArchitecture,
+        });
+      }
+    }
     // Apply explicit clientHints overrides on top of seeded UA
     if (Object.keys(clientHintsIn).length) {
       uaProfile = buildUaProfile({
+        ...(!conflictingSavedOs ? clientHintsIn : {}),
         userAgent: uaProfile.userAgent,
         os: uaProfile.os,
         chromeMajor: uaProfile.chromeMajor,
-        ...clientHintsIn,
-        ua_full_version: clientHintsIn.ua_full_version || uaProfile.chromeFull,
+        ua_full_version: savedIdentityMatchesProfileWithVersion ? (clientHintsIn.ua_full_version || uaProfile.chromeFull) : undefined,
       });
     }
   }
@@ -1702,12 +1772,12 @@ function buildFingerprint(profile = {}, options = {}) {
   // core count and GPU all come out of the same pool record, and only that single record is
   // sampled. The operating system has to be asked for explicitly because a desktop kernel
   // cannot fall into a phone identity by accident.
-  const mobileRequested = [fpIn.os, clientHintsIn.os, profile.os, uaProfile.os]
+  const mobileRequested = [profile.os, fpIn.os, clientHintsIn.os, uaProfile.os]
     .map((value) => String(value || '').toLowerCase())
     .find((value) => value === 'android' || value === 'ios');
   let mobileDevice = null;
   if (mobileRequested && supportsRuntimePersona(mobileRequested)) {
-    mobileDevice = mobilePersona(u32(seed, 52), mobileRequested, { chromeMajor: kernelMajor || undefined });
+    mobileDevice = mobilePersona(u32(seed, 52), mobileRequested, { chromeMajor: configuredChromeMajor || kernelMajor || undefined });
     uaOs = mobileDevice.os;
     if (!hasCoresOverride) cores = mobileDevice.cores;
     if (!hasMemoryOverride) memory = mobileDevice.deviceMemory;
@@ -1792,11 +1862,12 @@ function buildFingerprint(profile = {}, options = {}) {
   // sync assumes, so the panel comes from the persona without the desktop clamp.
   const mobileScreen = mobileDevice ? mobileDevice.screen : null;
   const screenWidth = mobileScreen
-    ? Math.round(Number(fpIn.screenWidth) || mobileScreen.width)
+    ? mobileScreen.width
     : Math.max(640, Math.round(Number(fpIn.screenWidth) || devicePersona?.screen?.width || width));
   const screenHeight = mobileScreen
-    ? Math.round(Number(fpIn.screenHeight) || mobileScreen.height)
+    ? mobileScreen.height
     : Math.max(480, Math.round(Number(fpIn.screenHeight) || devicePersona?.screen?.height || height));
+  const screenDpr = mobileScreen ? mobileDevice.dpr : (Number(fpIn.devicePixelRatio) || devicePixelRatio);
   const taskbarHeight = mobileScreen
     ? 0
     : Math.max(0, Math.round(Number(fpIn.taskbarHeight) || devicePersona?.screen?.taskbarHeight || (uaOs === 'macos' || uaOs === 'macos_arm' ? 25 : 40)));
@@ -1967,7 +2038,7 @@ function buildFingerprint(profile = {}, options = {}) {
     profileId: profile.id,
     os: uaOs,
     timezone: timezoneDynamic,
-    platform: fpIn.platform || uaProfile.platform || OS_PRESETS[uaOs].platformNav,
+    platform: mobileDevice ? mobileDevice.uaProfile.platform : (savedIdentityMatchesProfile && !conflictingSavedOs && !conflictingSavedVersion ? (fpIn.platform || uaProfile.platform) : uaProfile.platform) || OS_PRESETS[uaOs].platformNav,
     userAgent: uaProfile.userAgent,
     uaProfile,
     clientHints: uaProfile.clientHints,
@@ -1986,7 +2057,7 @@ function buildFingerprint(profile = {}, options = {}) {
       screenY,
       colorDepth: isHdrRequested ? (Number(fpIn.colorDepth) || colorDepth || 30) : 24,
       pixelDepth: isHdrRequested ? (Number(fpIn.colorDepth) || colorDepth || 30) : 24,
-      devicePixelRatio: Number(fpIn.devicePixelRatio) || devicePixelRatio,
+      devicePixelRatio: screenDpr,
     },
     webgl,
     canvas: {
@@ -2073,7 +2144,7 @@ function buildFingerprint(profile = {}, options = {}) {
     staticConfig: {
       hardwareConcurrency: useRealCores ? null : (Number(fpIn.hardwareConcurrency) > 0 ? Number(fpIn.hardwareConcurrency) : cores),
       deviceMemory: useRealMemory ? null : (Number(fpIn.deviceMemory) > 0 ? Number(fpIn.deviceMemory) : memory),
-      platform: fpIn.platform || uaProfile.platform || OS_PRESETS[uaOs].platformNav,
+      platform: mobileDevice ? mobileDevice.uaProfile.platform : (savedIdentityMatchesProfile && !conflictingSavedOs && !conflictingSavedVersion ? (fpIn.platform || uaProfile.platform) : uaProfile.platform) || OS_PRESETS[uaOs].platformNav,
       langs: Array.isArray(fpIn.languages) ? fpIn.languages : languages,
       canvasMark: Number.isFinite(Number(fpIn.canvasId)) ? Number(fpIn.canvasId) : canvasId,
       webglMark: Number.isFinite(Number(fpIn.webglId)) ? Number(fpIn.webglId) : webglId,

@@ -4103,6 +4103,9 @@ class BrowserEngine {
         languages: liveProbe.languages,
         hardwareConcurrency: liveProbe.hardwareConcurrency,
         deviceMemory: liveProbe.deviceMemory,
+        devicePixelRatio: liveProbe.devicePixelRatio,
+        screenWidth: liveProbe.screenWidth,
+        screenHeight: liveProbe.screenHeight,
       } : null,
     });
 

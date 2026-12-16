@@ -10,7 +10,7 @@
 
 const assert = require("assert");
 const personas = require("./mobile-personas");
-const { buildFingerprint, buildInjectionScript } = require("./fingerprint");
+const { buildFingerprint, buildInjectionScript, applyFingerprintToTab } = require("./fingerprint");
 
 const isMutateMode = process.argv.includes("--mutate");
 
@@ -26,6 +26,7 @@ const ios = personas.devicesForOs("ios");
 const ALL_DPR = personas.ANDROID_DPR_STEPS;
 const PANELS = personas.ANDROID_PANELS;
 
+async function main() {
 if (!isMutateMode) {
   console.log("Starting mobile-personas selftest (mode: NORMAL)...\n");
 
@@ -177,13 +178,120 @@ if (!isMutateMode) {
     && mobileAndroid.touch === true
     && mobileAndroid.consistency.ok === true);
 
-  const legacyOverrides = { platform: 'Win32', os: 'windows', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, canvasId: 42 };
-  const legacyMobile = buildFingerprint({ id: 'mobile-legacy', os: 'Android', privacy: { fingerprint: legacyOverrides } });
+  const mobileOsOverrides = { os: 'windows', platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/148.0.0.0', screenWidth: 1920, screenHeight: 1080, devicePixelRatio: 1, canvasId: 42 };
+  const legacyMobile = buildFingerprint({ id: 'mobile-legacy', os: 'Android', privacy: { fingerprint: mobileOsOverrides } });
   ok('existing Android profile ignores conflicting desktop identity overrides', legacyMobile.platform === 'Linux armv8l'
     && legacyMobile.screen.width === legacyMobile.mobileDevice.screen.width
     && legacyMobile.screen.height === legacyMobile.mobileDevice.screen.height
     && legacyMobile.screen.devicePixelRatio === legacyMobile.mobileDevice.dpr
-    && legacyOverrides.platform === 'Win32' && legacyOverrides.canvasId === 42);
+    && mobileOsOverrides.platform === 'Win32' && mobileOsOverrides.canvasId === 42);
+  const androidCdpCalls = [];
+  await applyFingerprintToTab(async (method, params) => { androidCdpCalls.push({ method, params }); return {}; }, null, legacyMobile, {}, { force: true });
+  const androidMetrics = androidCdpCalls.find((call) => call.method === 'Emulation.setDeviceMetricsOverride')?.params;
+  ok('Android CDP metrics use the persona viewport, panel and DPR', Boolean(androidMetrics)
+    && androidMetrics.width === legacyMobile.mobileDevice.viewport.width
+    && androidMetrics.height === legacyMobile.mobileDevice.viewport.height
+    && androidMetrics.screenWidth === legacyMobile.mobileDevice.screen.width
+    && androidMetrics.screenHeight === legacyMobile.mobileDevice.screen.height
+    && androidMetrics.deviceScaleFactor === legacyMobile.mobileDevice.dpr);
+
+  const macProfile = { id: 'mac-chrome-128', os: 'macOS', chromeMajor: 128, kernelVersion: '149.0.7827.114', privacy: { fingerprint: { os: 'windows', clientHints: { os: 'windows', platform: 'Windows', architecture: 'x86', bitness: '64' } } } };
+  const macFingerprint = buildFingerprint(macProfile);
+  ok('configured macOS Chrome 128 survives a Chrome 149 kernel and stale Windows hints', macFingerprint.userAgent.includes('Macintosh; Intel Mac OS X')
+    && macFingerprint.userAgent.includes('Chrome/128.')
+    && macFingerprint.userAgentMetadata.platform === 'macOS'
+    && macFingerprint.uaProfile.chromeMajor === 128);
+  const staleNestedUaProfile = buildFingerprint({
+    id: 'issue51-stale-ua', os: 'macOS', chromeMajor: 128, kernelVersion: '149.0',
+    privacy: { fingerprint: {
+      os: 'windows',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
+      clientHints: {
+        os: 'windows', platform: 'Windows', architecture: 'x86', bitness: '64',
+        ua_full_version: '149.0.7827.114', fullVersion: '149.0.7827.114', chromeMajor: 149,
+        brands: [{ brand: 'Google Chrome', version: '149' }, { brand: 'Chromium', version: '149' }],
+        fullVersionList: [{ brand: 'Google Chrome', version: '149.0.7827.114' }, { brand: 'Chromium', version: '149.0.7827.114' }],
+        formFactors: ['Desktop'],
+      },
+    } },
+  });
+  ok('stale nested Windows UA and Client Hints cannot override macOS Chrome 128', staleNestedUaProfile.userAgent.includes('Macintosh; Intel Mac OS X')
+    && staleNestedUaProfile.userAgent.includes('Chrome/128.')
+    && staleNestedUaProfile.userAgentMetadata.platform === 'macOS'
+    && staleNestedUaProfile.platform === 'MacIntel'
+    && staleNestedUaProfile.uaProfile.chromeMajor === 128);
+  ok('stale saved Chrome version and brand overrides are discarded', staleNestedUaProfile.userAgentMetadata.fullVersion.split('.')[0] === '128'
+    && staleNestedUaProfile.userAgentMetadata.fullVersionList.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version.split('.')[0] === '128')
+    && staleNestedUaProfile.userAgentMetadata.brands.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version === '128'));
+  const staleMajorOnly = buildFingerprint({
+    id: 'issue51-stale-major', os: 'macOS', chromeMajor: 128,
+    privacy: { fingerprint: { os: 'windows', clientHints: { chromeMajor: 149, brands: [{ brand: 'Google Chrome', version: '149' }], fullVersionList: [{ brand: 'Google Chrome', version: '149.0.7827.114' }], formFactors: ['Desktop'] } } },
+  });
+  ok('stale Client Hints major and brands do not leak into low or high entropy metadata', staleMajorOnly.userAgent.includes('Chrome/128.')
+    && staleMajorOnly.userAgentMetadata.brands.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version === '128')
+    && staleMajorOnly.userAgentMetadata.fullVersionList.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version.startsWith('128.')));
+  const staleSameOsUa = buildFingerprint({
+    id: 'issue51-same-os-stale-ua', os: 'macOS', chromeMajor: 128,
+    privacy: { fingerprint: { os: 'macOS', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36', clientHints: {
+      os: 'macOS', ua_full_version: '149.0.7827.114', fullVersion: '149.0.7827.114', chromeMajor: 149,
+      brands: [{ brand: 'Google Chrome', version: '149' }, { brand: 'Chromium', version: '149' }],
+      fullVersionList: [{ brand: 'Google Chrome', version: '149.0.7827.114' }, { brand: 'Chromium', version: '149.0.7827.114' }],
+    } } },
+  });
+  ok('same-OS nested stale UA and Client Hints version yield to configured Chrome major', staleSameOsUa.userAgent.includes('Chrome/128.')
+    && staleSameOsUa.userAgentMetadata.fullVersion.split('.')[0] === '128'
+    && staleSameOsUa.userAgentMetadata.platform === 'macOS'
+    && staleSameOsUa.platform === 'MacIntel'
+    && staleSameOsUa.userAgentMetadata.fullVersionList.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version.startsWith('128.'))
+    && staleSameOsUa.userAgentMetadata.brands.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version === '128'));
+  const androidExplicitMajor = buildFingerprint({ id: 'issue51-android-explicit-major', os: 'Android', chromeMajor: 128, kernelVersion: '149.0' });
+  ok('explicit Chrome major overrides kernel for Android persona UA and metadata', androidExplicitMajor.userAgent.includes('Chrome/128.')
+    && androidExplicitMajor.userAgentMetadata.fullVersion.split('.')[0] === '128'
+    && androidExplicitMajor.userAgentMetadata.fullVersionList.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version.startsWith('128.')));
+  const staleMacArchitecture = buildFingerprint({ id: 'issue51-stale-mac-architecture', os: 'macOS', privacy: { fingerprint: { os: 'macos_arm', clientHints: { os: 'macOS', architecture: 'arm' } } } });
+  ok('macOS profile drops stale Apple Silicon architecture hints', staleMacArchitecture.userAgentMetadata.platform === 'macOS'
+    && staleMacArchitecture.userAgentMetadata.architecture === 'x86'
+    && /ANGLE Metal Renderer: Intel\(/.test(staleMacArchitecture.webgl.renderer));
+  const staleArmProfileArchitecture = buildFingerprint({ id: 'issue51-stale-arm-profile-architecture', os: 'macos_arm', privacy: { fingerprint: { clientHints: { architecture: 'x86' } } } });
+  ok('Apple Silicon profile ignores stale x86 architecture hints', staleArmProfileArchitecture.userAgentMetadata.architecture === 'arm'
+    && staleArmProfileArchitecture.uaProfile.metadata.architecture === 'arm');
+  const staleDesktopMobileHint = buildFingerprint({ id: 'issue51-stale-desktop-mobile-hint', os: 'Windows', privacy: { fingerprint: { clientHints: { mobile: true, model: 'Pixel' } } } });
+  ok('desktop profile drops stale mobile Client Hints', staleDesktopMobileHint.userAgentMetadata.platform === 'Windows'
+    && staleDesktopMobileHint.userAgentMetadata.mobile === false
+    && staleDesktopMobileHint.userAgentMetadata.model === '');
+  const nestedUaWithoutExplicitMajor = buildFingerprint({
+    id: 'issue51-nested-ua-kernel-match', os: 'macOS', kernelVersion: '149.0.7827.114',
+    privacy: { fingerprint: { os: 'macOS', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36', clientHints: {
+      os: 'macOS', ua_full_version: '149.0.7827.114', fullVersion: '149.0.7827.114', chromeMajor: 149,
+      brands: [{ brand: 'Google Chrome', version: '149' }, { brand: 'Chromium', version: '149' }],
+      fullVersionList: [{ brand: 'Google Chrome', version: '149.0.7827.114' }, { brand: 'Chromium', version: '149.0.7827.114' }],
+    } } },
+  });
+  ok('nested Chrome 149 UA and metadata survive matching kernel without explicit major', nestedUaWithoutExplicitMajor.userAgent.includes('Chrome/149.')
+    && nestedUaWithoutExplicitMajor.userAgentMetadata.fullVersion.split('.')[0] === '149'
+    && nestedUaWithoutExplicitMajor.userAgentMetadata.fullVersionList.filter((item) => /^(Chromium|Google Chrome)$/.test(item.brand)).every((item) => item.version.startsWith('149.')));
+  const coherentFullVersion = buildFingerprint({
+    id: 'issue51-coherent-full-version', os: 'macOS', chromeMajor: 128,
+    privacy: { fingerprint: { os: 'macOS', ua_full_version: '128.0.6613.120', clientHints: { ua_full_version: '128.0.6613.120', fullVersionList: [{ brand: 'Google Chrome', version: '128.0.6613.120' }] } } },
+  });
+  ok('a saved full version matching the selected Chrome major is preserved', coherentFullVersion.userAgentMetadata.fullVersion === '128.0.6613.120'
+    && coherentFullVersion.userAgentMetadata.fullVersionList.some((item) => item.brand === 'Google Chrome' && item.version === '128.0.6613.120'));
+  const legacyMacPool = [];
+  for (let i = 0; i < 24; i += 1) {
+    legacyMacPool.push(buildFingerprint({ id: `issue51-mac-intel-${i}`, os: 'macOS' }));
+    legacyMacPool.push(buildFingerprint({ id: `issue51-mac-arm-${i}`, os: 'macos_arm' }));
+  }
+  ok('legacy macOS GPU pools stay aligned with Intel and Apple Silicon profile architecture', legacyMacPool.every((fp) => {
+    if (fp.os === 'macos_arm') return /ANGLE Metal Renderer: Apple M[1-9]/.test(fp.webgl.renderer);
+    return !/ANGLE Metal Renderer: Apple M[1-9]/.test(fp.webgl.renderer);
+  }));
+  const explicitUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+  const customProfile = { ...macProfile, os: 'Windows' };
+  const explicitUaFingerprint = buildFingerprint({ ...customProfile, userAgent: explicitUa });
+  const savedExplicitUaFingerprint = buildFingerprint({ ...customProfile, userAgent: '', privacy: { fingerprint: { userAgent: explicitUa } } });
+  ok('an explicitly configured full UA remains authoritative', explicitUaFingerprint.userAgent === explicitUa
+    && explicitUaFingerprint.uaProfile.os === 'windows'
+    && savedExplicitUaFingerprint.userAgent === explicitUa);
 
   const legacyUaMobile = buildFingerprint({ id: 'mobile-legacy-ua', os: 'Android', privacy: { fingerprint: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/148.0.0.0', devicePixelRatio: 1 } } });
   ok('existing Android profile ignores stale desktop UA and DPR', /Android/.test(legacyUaMobile.userAgent)
@@ -264,3 +372,6 @@ if (!isMutateMode) {
   console.log(`\nmobile-personas-selftest [MUTATION]: ${passed} mutation sensitivity checks passed.`);
   process.exit(0);
 }
+}
+
+main().catch((error) => { console.error(error); process.exitCode = 1; });

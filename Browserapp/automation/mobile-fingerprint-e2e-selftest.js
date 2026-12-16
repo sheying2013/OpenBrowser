@@ -86,6 +86,7 @@ const PROBE = `(async () => {
   out.screenW = screen.width; out.screenH = screen.height;
   out.availW = screen.availWidth; out.availH = screen.availHeight;
   out.dpr = window.devicePixelRatio;
+  out.resolutionMatch = window.matchMedia("(resolution: " + window.devicePixelRatio + "dppx)").matches;
   out.innerW = window.innerWidth; out.innerH = window.innerHeight;
   out.outerW = window.outerWidth; out.outerH = window.outerHeight;
 
@@ -344,6 +345,10 @@ async function runBrowserSession(fp, profile) {
       assert.strictEqual(liveA.outerW, liveA.innerW, "outerWidth tracks phone viewport (no desktop frame)");
       assert.ok(Math.abs(liveA.innerH - deviceAndroid.viewport.height) <= 2, "innerHeight aligns with viewport");
       assert.strictEqual(liveA.availW, liveA.screenW, "availWidth matches screen width");
+    });
+
+    check("Android resolution media query matches device DPR", () => {
+      assert.strictEqual(liveA.resolutionMatch, true, "resolution media query tracks devicePixelRatio");
     });
 
     check("Android pointer media queries report touch device", () => {

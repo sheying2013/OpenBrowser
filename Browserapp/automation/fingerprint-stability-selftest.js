@@ -225,6 +225,7 @@ function main() {
     name: 'schema',
     networkMode: 'proxy',
     proxy: 'socks5://127.0.0.1:1080',
+    chromeMajor: 128,
     privacy: {
       battery: 'noise',
       webgpu: 'webgl',
@@ -243,6 +244,7 @@ function main() {
     },
   });
   assert.strictEqual(sanitized.privacy.battery, 'noise');
+  assert.strictEqual(sanitized.chromeMajor, 128);
   assert.strictEqual(sanitized.privacy.webgpu, 'webgl');
   assert.strictEqual(sanitized.privacy.webrtcPolicy, 1); // derived from webrtc=real
   assert.strictEqual(sanitized.privacy.stabilityMode, 'force');

@@ -221,6 +221,18 @@ try {
     }).toString() + ')()');
     assert.equal(value.saved, 'ja-JP'); assert.equal(value.reopened, 'ja-JP');
   });
+  check('Chrome major persists through profile normalize, save and reopen', () => {
+    const value = run(() => {
+      ui.profiles[0] = normalizeProfileSettings({ ...ui.profiles[0], os: 'macOS', userAgent: '', chromeMajor: 128 });
+      openProfileEditor(ui.profiles[0].id);
+      const reopened = document.querySelector('#editor-ua-chrome-major').value;
+      editorSet('#editor-ua-chrome-major', '129');
+      const draft = editorDraft(false);
+      const roundTrip = normalizeProfileSettings(draft);
+      return { saved: roundTrip.chromeMajor, reopened };
+    });
+    assert.deepEqual(value, { saved: 129, reopened: '128' });
+  });
   check('switching to Android clears stale desktop identity overrides', () => {
     const value = run(() => {
       const previous = ui.profiles[0];

@@ -313,6 +313,10 @@ function normalizeProfileSettings(profile) {
     proxyId,
     allowFailedProxy,
     userAgent: String(value.userAgent || ''),
+    chromeMajor: (() => {
+      const n = Number(value.chromeMajor);
+      return Number.isInteger(n) && n >= 100 && n <= 200 ? n : null;
+    })(),
     cookies: String(value.cookies || ''),
     note: String(value.note || ''),
     tag: String(value.tag || ''),
@@ -507,6 +511,7 @@ function cloneProfilePreferences(profile) {
   return {
     os: value.os,
     userAgent: value.userAgent,
+    chromeMajor: value.chromeMajor,
     width: value.width,
     height: value.height,
     note: value.note,
@@ -2360,6 +2365,12 @@ function editorDraft(strict = true) {
     browser: 'Google Chrome',
     os: $('#editor-os')?.value || current.os || 'Windows',
     userAgent: ($('#editor-user-agent')?.value || '').trim(),
+    chromeMajor: (() => {
+      const raw = ($('#editor-ua-chrome-major')?.value || '').trim();
+      if (!raw) return null;
+      const n = Number(raw);
+      return Number.isInteger(n) && n >= 100 && n <= 200 ? n : null;
+    })(),
     cookies: strict ? editorCookies() : ($('#editor-cookies')?.value || '').trim(),
     language: window.OpenBrowserLocale.resolveProfileLanguage({
       language: $('#editor-language')?.value || current.language || 'en-US',
@@ -2540,6 +2551,7 @@ function applyProfileToEditor(profile) {
   editorSet('#editor-browser', 'Google Chrome');
   editorSet('#editor-os', profile.os);
   editorSet('#editor-user-agent', profile.userAgent);
+  editorSet('#editor-ua-chrome-major', profile.chromeMajor == null ? '' : profile.chromeMajor);
   editorSet('#editor-cookies', (() => {
     if (!profile.cookies) return '';
     try { return JSON.stringify(JSON.parse(profile.cookies), null, 2); } catch (_) { return profile.cookies; }
