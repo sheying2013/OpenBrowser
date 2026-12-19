@@ -11,7 +11,6 @@ class WindowSyncBridge {
     endSync,
     restartSync,
     getSyncState,
-    setSelection,
     tile,
     getSettings,
     updateSettings,
@@ -21,7 +20,6 @@ class WindowSyncBridge {
     this.endSync = endSync;
     this.restartSync = restartSync;
     this.getSyncState = getSyncState;
-    this.setSelection = setSelection;
     this.tile = tile;
     this.getSettings = getSettings;
     this.updateSettings = updateSettings;
@@ -52,14 +50,17 @@ class WindowSyncBridge {
     };
   }
 
-  async start(profileIds = [], options = {}) {
-    const ids = Array.isArray(profileIds) ? profileIds.map(String) : [];
-    if (ids.length) this.setSelection?.(ids);
+  async start(profileIds, options = {}) {
+    // Only an omitted argument may reuse the current UI selection. An explicit
+    // empty list must not unexpectedly start a previously selected group.
+    const ids = profileIds === undefined ? undefined : Array.isArray(profileIds) ? profileIds.map(String) : [];
+    if (ids && new Set(ids).size < 2) throw new Error('请至少选择两个运行中的浏览器环境');
     if (options.settings) this.updateSettings?.(options.settings);
-    if (options.tile !== false && ids.length >= 2) {
-      await this.tile?.(ids, options.cascade === true);
-    }
-    return this.beginSync(ids.length ? ids : undefined);
+    // The host validates liveness before moving any windows and owns the layout.
+    return this.beginSync(ids, {
+      tile: options.tile !== false,
+      cascade: options.cascade === true,
+    });
   }
 
   stop() {

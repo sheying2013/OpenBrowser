@@ -7899,7 +7899,37 @@ class BrowserEngine {
     return ids.map((id) => ({ id, item: this.running.get(id) }))
       .filter((entry) => entry.item?.port && !entry.item.cleanedUp && !entry.item.stopping);
   }
-  async sessions() { const result = []; for (const { id, item } of this.runningWithCdp([...this.running.keys()])) { try { result.push({ id, profile: this.profiles.get(id), port: item.port, browser: item.browser.name, tabs: await cdp.tabs(item.port) }); } catch (error) { result.push({ id, profile: this.profiles.get(id), port: item.port, browser: item.browser.name, tabs: [], error: error.message }); } } return result; }
+  async sessions({ summary = false } = {}) {
+    const entries = this.runningWithCdp([...this.running.keys()]);
+    const result = new Array(entries.length);
+    let cursor = 0;
+    const current = ({ id, item }) => this.running.get(id) === item && !item.stopping && !item.cleanedUp;
+    const collect = async () => {
+      while (cursor < entries.length) {
+        const index = cursor++;
+        const entry = entries[index];
+        if (!current(entry)) continue;
+        const { id, item } = entry;
+        const row = { id, port: item.port, browser: item.browser?.name, tabs: [] };
+        try { row.tabs = await cdp.tabs(item.port); }
+        catch (error) { row.error = String(error?.message || error); }
+        result[index] = row;
+      }
+    };
+    // Bound outstanding loopback requests; completion order must not change the default master.
+    await Promise.all(Array.from({ length: Math.min(8, entries.length) }, collect));
+    return result.filter((row, index) => current(entries[index])).map((row) => {
+      const profile = this.profiles.get(row.id);
+      if (!summary) return { ...row, profile };
+      // Only the sync panel needs this projection. Keep the full tab-list API unchanged.
+      const { id = row.id, number, name, title, tag, browser, kernelVersion } = profile || {};
+      return {
+        ...row, profile: { id, number, name, title, tag, browser, kernelVersion },
+        tabCount: row.tabs.length,
+        tabs: row.tabs.slice(0, 6).map(({ title, url }) => ({ title, url })),
+      };
+    });
+  }
   async startCookieRobot(profileId, config = {}) {
     const safeId = String(profileId || '').trim();
     const item = this.running.get(safeId);

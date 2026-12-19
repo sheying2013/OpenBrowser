@@ -1081,6 +1081,43 @@ function normalizeBounds(bounds) {
   };
 }
 
+let previewRequest = 0;
+let previewActivation = null;
+async function runWindowAction(payload) {
+  const ids = sanitizeIds(payload.ids);
+  const entries = engine.runningWithCdp(ids);
+  const action = String(payload.action);
+  if (!entries.length || entries.length !== ids.length) throw new Error('所选窗口已关闭，请刷新会话');
+  if (action === 'preview') {
+    if (entries.length !== 1) throw new Error('请选择一个窗口进行预览');
+    const request = ++previewRequest;
+    const { id, item } = entries[0];
+    // Lookups may overlap. Serialize only the final activation, so an earlier
+    // browser cannot take focus back after the latest one has been raised.
+    try {
+      const [tab] = await cdp.tabs(item.port);
+      if (previewActivation) await previewActivation.catch(() => {});
+      if (request !== previewRequest) return { superseded: true };
+      if (!tab || engine.running.get(id) !== item || item.stopping || item.cleanedUp) {
+        throw new Error('没有可预览的窗口，请刷新会话');
+      }
+      previewActivation = cdp.activateTab(item.port, tab.id);
+      try { await previewActivation; }
+      finally { previewActivation = null; }
+    } catch (error) {
+      if (request === previewRequest) throw error;
+    }
+    return request === previewRequest ? { success: true, count: 1 } : { superseded: true };
+  }
+  if (action === 'tile') return tile(ids, false);
+  if (action === 'cascade') return tile(ids, true);
+  if (!['minimized', 'normal', 'maximized', 'fullscreen'].includes(action)) throw new Error('Unknown window action');
+  const transitions = await Promise.all(entries.map(({ item }) => cdp.setWindowState(item.port, action, action === 'fullscreen'
+    ? { verify: true, fallbackState: 'maximized' }
+    : {})));
+  return { success: true, count: entries.length, degraded: transitions.filter((value) => value?.degraded).length };
+}
+
 async function tile(ids, cascade = false) {
   const entries = engine.runningWithCdp(sanitizeIds(ids));
   if (!entries.length) throw new Error('No selected browser has a CDP session');
@@ -1201,11 +1238,25 @@ const {
 
 const { canMirrorTabUrl, canDomLiveSyncTabUrl } = createTabUrlPolicy({ isEnvironmentStartUrl });
 
-async function syncTabsFromMaster(ids) {
-  const entries = engine.runningWithCdp(sanitizeIds(ids));
-  if (entries.length < 2) throw new Error('Select at least two running browser environments');
+function syncMembers(ids) {
+  const selected = sanitizeIds(ids);
+  const entries = engine.runningWithCdp(selected);
+  if (selected.length < 2 || entries.length !== selected.length) {
+    throw new Error('请至少选择两个运行中的浏览器环境，并确认所选窗口均未关闭');
+  }
+  return entries;
+}
+
+async function syncTabsFromMaster(ids, checkStart = () => {}) {
+  const entries = syncMembers(ids);
   const masterEntry = entries[0];
   const slaveEntries = entries.slice(1);
+  const assertCurrent = (entry) => {
+    checkStart();
+    if (engine.running.get(entry.id) !== entry.item || entry.item.stopping || entry.item.cleanedUp) {
+      throw new Error('所选窗口已关闭或重启，请刷新会话后重试');
+    }
+  };
 
   // Filter master tabs: mirror normal web pages and navigable internal pages,
   // excluding dangerous or malformed URLs. Cap at MAX_SYNC_TABS.
@@ -1214,16 +1265,24 @@ async function syncTabsFromMaster(ids) {
 
   const slaveSummaries = [];
   for (const slave of slaveEntries) {
+    assertCurrent(masterEntry);
+    assertCurrent(slave);
     const summary = { id: slave.id, mirrored: 0, failed: 0, errors: [] };
     try {
       const existing = (await cdp.tabs(slave.item.port)).filter((tab) => canMirrorTabUrl(tab?.url));
       for (let index = 0; index < urls.length; index += 1) {
+        assertCurrent(masterEntry);
+        assertCurrent(slave);
         const sourceUrl = urls[index];
         const targetUrl = isEnvironmentStartUrl(sourceUrl) ? (environmentStartUrl(slave) || sourceUrl) : sourceUrl;
         try {
           if (existing[index]) {
             await cdp.call(existing[index].webSocketDebuggerUrl, 'Page.navigate', { url: targetUrl })
-              .catch(() => cdp.navigate(slave.item.port, targetUrl));
+              .catch(() => {
+                assertCurrent(masterEntry);
+                assertCurrent(slave);
+                return cdp.navigate(slave.item.port, targetUrl);
+              });
           } else {
             await cdp.newTab(slave.item.port, targetUrl);
           }
@@ -1267,20 +1326,58 @@ function handleLiveSyncEvent(value) {
   }
 }
 
-async function beginSync(ids = syncSelection) {
-  let selected = sanitizeIds(ids);
-  if (selected.length < 2) selected = engine.runningWithCdp([...engine.running.keys()]).map((entry) => entry.id);
-  if (selected.length < 2) throw new Error('\u8bf7\u81f3\u5c11\u9009\u62e9\u4e24\u4e2a\u8fd0\u884c\u4e2d\u7684\u6d4f\u89c8\u5668\u73af\u5883');
-  syncSelection = selected;
-  await tile(selected, false);
-  const tabs = await syncTabsFromMaster(selected);
-  await liveSync.start(selected);
-  syncState = { active: true, master: selected[0], selected };
-  emit({ type: 'sync-state', ...syncSnapshot() });
-  return { success: true, ...tabs, state: syncSnapshot() };
+let pendingSyncStart = null;
+
+function updateSyncSelection(ids) {
+  if (syncState.active || pendingSyncStart) return syncSnapshot();
+  const selected = sanitizeIds(ids);
+  if (selected.length !== syncSelection.length || selected.some((id, i) => id !== syncSelection[i])) {
+    syncSelection = selected;
+    syncState.selected = [...selected];
+    emit({ type: 'sync-state', ...syncSnapshot(), reason: 'selection' });
+  }
+  return syncSnapshot();
+}
+
+async function beginSync(ids = syncSelection, options = {}) {
+  if (pendingSyncStart) throw new Error('\u6b63\u5728\u542f\u52a8\u540c\u6b65\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5');
+  const entries = syncMembers(ids);
+  const selected = entries.map(({ id }) => id);
+  if (syncState.active) endSync();
+  const start = { cancelled: false };
+  pendingSyncStart = start;
+  const checkStart = () => {
+    if (start.cancelled) throw new Error('\u5df2\u53d6\u6d88\u540c\u6b65\u542f\u52a8');
+  };
+  const checkMembers = () => {
+    checkStart();
+    if (entries.some(({ id, item }) => engine.running.get(id) !== item || item.stopping || item.cleanedUp)) {
+      throw new Error('\u6240\u9009\u7a97\u53e3\u5df2\u5173\u95ed\u6216\u91cd\u542f\uff0c\u8bf7\u5237\u65b0\u4f1a\u8bdd\u540e\u91cd\u8bd5');
+    }
+  };
+  let activating = false;
+  try {
+    if (options.tile !== false) await tile(selected, options.cascade === true);
+    checkMembers();
+    const tabs = await syncTabsFromMaster(selected, checkStart);
+    checkMembers();
+    activating = true;
+    await liveSync.start(selected);
+    checkMembers();
+    syncSelection = selected;
+    syncState = { active: true, master: selected[0], selected };
+    emit({ type: 'sync-state', ...syncSnapshot() });
+    return { success: true, ...tabs, state: syncSnapshot() };
+  } catch (error) {
+    if (activating) liveSync.stop();
+    throw error;
+  } finally {
+    pendingSyncStart = null;
+  }
 }
 
 function endSync() {
+  if (pendingSyncStart) pendingSyncStart.cancelled = true;
   liveSync?.stop();
   syncState = { active: false, master: null, selected: [...syncSelection] };
   emit({ type: 'sync-state', ...syncSnapshot() });
@@ -1842,11 +1939,6 @@ app.whenReady().then(async () => {
       endSync,
       restartSync,
       getSyncState: syncSnapshot,
-      setSelection: (ids) => {
-        syncSelection = sanitizeIds(ids);
-        syncState.selected = [...syncSelection];
-        emit({ type: 'sync-state', ...syncSnapshot() });
-      },
       tile,
       emit,
       port: (process.env.OPENBROWSER_API_PORT !== undefined && String(process.env.OPENBROWSER_API_PORT).trim() !== '' && Number.isFinite(Number(process.env.OPENBROWSER_API_PORT)))
@@ -2098,24 +2190,15 @@ app.whenReady().then(async () => {
   });
   registerTrustedIpc('extensions:remove', (_event, id) => engine.removeExtension(String(id)));
 
-  registerTrustedIpc('sync:sessions', () => engine.sessions());
-  registerTrustedIpc('sync:selection', (_event, ids) => { syncSelection = sanitizeIds(ids); syncState.selected = [...syncSelection]; emit({ type: 'sync-state', ...syncSnapshot() }); return syncSnapshot(); });
+  registerTrustedIpc('sync:sessions', () => engine.sessions({ summary: true }));
+  registerTrustedIpc('sync:selection', (_event, ids) => updateSyncSelection(ids));
   registerTrustedIpc('sync:state', () => syncSnapshot());
   registerTrustedIpc('sync:settings:get', () => liveSync.getSettings());
   registerTrustedIpc('sync:settings:set', (_event, value) => liveSync.updateSettings(value));
   registerTrustedIpc('sync:start', (_event, ids) => beginSync(ids));
   registerTrustedIpc('sync:stop', () => endSync());
   registerTrustedIpc('sync:restart', () => restartSync());
-  registerTrustedIpc('sync:window', async (_event, payload) => {
-    const ids = sanitizeIds(payload.ids); const entries = engine.runningWithCdp(ids); const action = String(payload.action);
-    if (action === 'tile') return tile(ids, false);
-    if (action === 'cascade') return tile(ids, true);
-    if (!['minimized', 'normal', 'maximized', 'fullscreen'].includes(action)) throw new Error('Unknown window action');
-    const transitions = await Promise.all(entries.map(({ item }) => cdp.setWindowState(item.port, action, action === 'fullscreen'
-      ? { verify: true, fallbackState: 'maximized' }
-      : {})));
-    return { success: true, count: entries.length, degraded: transitions.filter((value) => value?.degraded).length };
-  });
+  registerTrustedIpc('sync:window', (_event, payload) => runWindowAction(payload));
   registerTrustedIpc('sync:text', async (_event, payload) => {
     const ids = sanitizeIds(payload.ids); const action = String(payload.action); const text = String(payload.text || '').slice(0, 100000);
     const entries = new Map(engine.runningWithCdp(ids).map((entry) => [entry.id, entry]));

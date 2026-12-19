@@ -26,7 +26,6 @@ async function startAutomation(context = {}) {
     endSync,
     restartSync,
     getSyncState,
-    setSelection,
     tile,
     emit = () => {},
     port = (context.port !== undefined && Number.isFinite(Number(context.port)))
@@ -60,7 +59,6 @@ async function startAutomation(context = {}) {
     endSync,
     restartSync,
     getSyncState,
-    setSelection,
     tile,
     // Read-only accessors are reached from the health endpoint, so they must
     // tolerate a stack mounted without the sync controller.

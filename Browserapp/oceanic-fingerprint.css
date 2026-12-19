@@ -1279,6 +1279,31 @@ html[data-ui-theme="oceanic-fingerprint"] #view-profiles .table-card tbody tr.se
   background-color: var(--ink-surface-3) !important;
 }
 
+/* Sync rows paint their own cells: don't let the legacy blue row color or
+   role label show through the themed table, particularly in dark mode. */
+html[data-ui-theme="oceanic-fingerprint"] #session-table .selected-row {
+  background: var(--ink-surface-1) !important;
+  box-shadow: none;
+}
+html[data-ui-theme="oceanic-fingerprint"] #session-table .selected-row td {
+  background: var(--ink-surface-2) !important;
+}
+html[data-ui-theme="oceanic-fingerprint"] #session-table tr:hover td {
+  background: var(--ink-surface-hover) !important;
+}
+html[data-ui-theme="oceanic-fingerprint"] #session-table .master-row td {
+  background: var(--ink-surface-active) !important;
+}
+html[data-ui-theme="oceanic-fingerprint"] #session-table .master-row td:first-child {
+  box-shadow: inset 3px 0 var(--ink-cyan-accent);
+}
+html[data-ui-theme="oceanic-fingerprint"] #session-table .sync-role {
+  color: var(--ink-text-secondary);
+}
+html[data-ui-theme="oceanic-fingerprint"] #session-table .selected-row .sync-role {
+  color: var(--ink-text-primary);
+}
+
 /* 序号列、环境名小标题 */
 html[data-ui-theme="oceanic-fingerprint"] .profile-name strong {
   color: var(--ink-text-primary) !important;

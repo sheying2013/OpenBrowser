@@ -127,16 +127,21 @@ async function main() {
   await rpaStore.load();
   const rpa = new RpaEngine({ engine, store: rpaStore, emit: () => {} });
   const syncState = { active: false, selected: [] };
-  let syncTileCount = 0;
+  const syncLayouts = [];
+  const tile = async (_ids, cascade) => { syncLayouts.push(cascade ? 'cascade' : 'tile'); };
   let syncSettingsUpdateCount = 0;
   const syncBridge = new WindowSyncBridge({
     getLiveSync: () => null,
-    beginSync: async (ids) => { syncState.active = Boolean(ids?.length); syncState.selected = ids || []; return syncState; },
+    beginSync: async (ids, options) => {
+      if (options.tile) await tile(ids, options.cascade);
+      syncState.active = Boolean(ids?.length);
+      syncState.selected = ids || [];
+      return syncState;
+    },
     endSync: () => { syncState.active = false; return syncState; },
     restartSync: async () => syncState,
     getSyncState: () => syncState,
-    setSelection: (ids) => { syncState.selected = ids; },
-    tile: async () => { syncTileCount += 1; return true; },
+    tile,
     getSettings: () => ({}),
     updateSettings: (patch) => { syncSettingsUpdateCount += 1; return patch; },
   });
@@ -347,7 +352,11 @@ async function main() {
   const dedicatedSyncSettings = await request('POST', '/api/sync/settings', { keyboard: false });
   record('local-api sync settings use dedicated route', dedicatedSyncSettings.status === 200 && syncSettingsUpdateCount === 1);
   const syncStart = await request('POST', '/api/sync/start', { profileIds: ['mcp-fp', 'fp1'], operate: 'click,scroll' });
-  record('local-api sync start', syncStart.status === 200 && syncStart.body.code === 0 && syncTileCount === 1 && syncState.active === true);
+  record('local-api sync start tiles once', syncStart.status === 200 && syncStart.body.code === 0 && syncLayouts.join() === 'tile' && syncState.active === true);
+  const noLayout = await request('POST', '/api/sync/start', { profileIds: ['mcp-fp', 'fp1'], tile: false });
+  record('local-api sync can skip arrangement', noLayout.body.code === 0 && syncLayouts.join() === 'tile');
+  const cascade = await request('POST', '/api/window-sync/start', { profileIds: ['mcp-fp', 'fp1'], cascade: true });
+  record('local-api sync can cascade once', cascade.body.code === 0 && syncLayouts.join() === 'tile,cascade');
 
   const encodedPlanId = 'plan id/encoded';
   await rpaStore.upsertPlan({ id: encodedPlanId, plan_name: 'Encoded Plan', profile_ids: ['fp1'], steps: [{ type: 'wait', ms: 1 }] });

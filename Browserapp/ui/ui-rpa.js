@@ -80,7 +80,7 @@ async function confirmRpaAction(options) {
   return false;
 }
 
-function showRpaPanel(tab) {
+function showRpaPanel(tab = currentRpaTab) {
   currentRpaTab = tab || 'flows';
   document.querySelectorAll('[data-rpa-panel]').forEach((el) => {
     el.hidden = el.getAttribute('data-rpa-panel') !== currentRpaTab;
@@ -906,15 +906,6 @@ document.getElementById('rpa-store-chips')?.addEventListener('click', (event) =>
   const select = document.getElementById('rpa-store-cat');
   if (select) select.value = rpaStoreActiveCat;
   refreshRpaStore().catch((e) => toast(e.message));
-});
-
-// fix nav: when clicking rpa child, switch view with tab
-document.addEventListener('click', (event) => {
-  const nav = event.target.closest('.nav[data-view]');
-  if (!nav) return;
-  if (nav.dataset.view === 'rpa') {
-    currentRpaTab = nav.dataset.rpaTab || currentRpaTab || 'flows';
-  }
 });
 
 document.getElementById('rpa-menu-toggle')?.addEventListener('click', (event) => {

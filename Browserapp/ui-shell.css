@@ -598,6 +598,17 @@ body {
 .content > main > .view.rpa-view {
   min-height: 0 !important;
 }
+/* Keep the two large tables' layout trees across navigation without painting,
+   adding scroll height or exposing hidden controls to keyboard navigation. */
+@supports (content-visibility: hidden) {
+  .content > main > :is(#view-sync, #view-profiles):not(.active) {
+    display: block;
+    content-visibility: hidden;
+    height: 0;
+    overflow: clip;
+  }
+}
+
 #view-profiles { min-width: 0; }
 #view-profiles .profile-empty-state {
   padding: 48px 20px;
@@ -1256,6 +1267,9 @@ html.reduce-transparency .sidebar, html.reduce-transparency .content > header, h
   margin-bottom: 8px;
 }
 
+/* Themed flex buttons must still obey the runtime start/stop state. */
+#view-sync .sync-toolbar .sync-command[hidden] { display: none !important; }
+
 #view-sync .sync-toolbar > *,
 #view-sync .sync-toolbar-actions > *,
 #view-sync .sync-toolbar-status > * {
@@ -1383,10 +1397,28 @@ html.reduce-transparency .sidebar, html.reduce-transparency .content > header, h
   grid-column: 1 / -1;
 }
 
+#view-sync .sync-table {
+  overflow: auto;
+}
+
+/* Keep the action console reachable when the session list is many screens long. */
+@media (min-width: 1181px) {
+  #view-sync .console {
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 134px);
+  }
+}
+
 @media (max-width: 1180px) {
   #view-sync .sync-layout {
     grid-template-columns: minmax(0, 1fr);
     min-height: 0;
+  }
+
+  #view-sync .sync-table {
+    flex: 0 1 auto;
+    max-height: clamp(240px, 45vh, 540px);
   }
 
   #view-sync .console {

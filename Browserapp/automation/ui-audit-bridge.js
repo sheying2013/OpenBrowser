@@ -8,7 +8,11 @@ window.addEventListener('unhandledrejection', (event) => window.__uiAuditErrors.
 const bridge = {
   onEvent: (handler) => { window.__uiAuditEventHandlers.push(handler); },
   getProfile: async (id) => window.__uiAuditGetProfile ? window.__uiAuditGetProfile(id) : (window.__uiAuditExternalProfiles?.[id] || null),
-  getInfo: async () => ({ platform: 'darwin', appVersion: '1.0.24', browsers: [], profileRoot: 'UI-AUDIT-FIXTURE' }),
+  getInfo: async () => ({ platform: 'darwin', appVersion: document.getElementById('app-version')?.textContent.trim().replace(/^v/, ''), browsers: [], profileRoot: 'UI-AUDIT-FIXTURE' }),
+  rpaPlans: async () => [],
+  rpaTasks: async () => [],
+  rpaStatus: async () => ({ count: 0, running: [] }),
+  rpaTemplates: async () => ({ list: [], categories: ['全部'], config: {} }),
   getSyncState: async () => ({ active: false, selected: [] }),
   kernelStatus: async () => ({ installed: true, kernel: { version: '148.0.7778.165', source: 'openbrowser-148' } }),
   setSyncSettings: async () => ({}),
@@ -48,6 +52,10 @@ window.ops = new Proxy(bridge, {
   get(target, key) {
     if (key in target) return target[key];
     if (typeof key !== 'string') return undefined;
-    return (...args) => { window.__uiAuditCalls.push(key); return Promise.resolve({}); };
+    return (...args) => {
+      // When the fixture deletes the call log to exercise real paging, stay a plain stub.
+      if (Array.isArray(window.__uiAuditCalls)) window.__uiAuditCalls.push(key);
+      return Promise.resolve({});
+    };
   },
 });

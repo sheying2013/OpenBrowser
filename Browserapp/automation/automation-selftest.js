@@ -492,7 +492,6 @@ async function main() {
     endSync: () => { syncActive = false; return { success: true }; },
     restartSync: async () => ({ success: true }),
     getSyncState: () => ({ active: syncActive, master: syncActive ? 'p1' : null, selected: syncActive ? ['p1', 'p2'] : [] }),
-    setSelection: () => {},
     tile: async () => ({ success: true }),
     getSettings: () => ({ keyboard: true, click: true, scroll: true, track: true }),
     updateSettings: (value) => value,

@@ -451,6 +451,29 @@ try {
     assert.ok(value.title.includes('148.0.7778.165'), value.title);
     assert.equal(value.clipped, false, 'kernel label must fit the compact column without ellipsis');
   });
+  for (const mode of ['dark', 'light']) {
+    check(`${mode}: sync role contrast and action-cell alignment for master, member and unselected`, () => {
+      evaluate(`document.documentElement.dataset.colorMode = '${mode}'`);
+      const rows = run(() => {
+        switchView('sync');
+        sessions = ['master', 'member', 'other'].map((id, i) => ({ id, profile: { id, number: i + 1 }, tabs: [] }));
+        selectedSessions = new Set(['master', 'member']);
+        preferredMasterId = 'master';
+        renderSessions();
+        return [...document.querySelectorAll('#session-table tr')].map(row => ({
+          contrast: window.__auditContrast(row.querySelector('.sync-role')),
+          cell: getComputedStyle(row.cells[6]).display,
+          gap: Math.abs(row.cells[6].getBoundingClientRect().height - row.getBoundingClientRect().height),
+        }));
+      });
+      assert.equal(rows.length, 3);
+      for (const row of rows) {
+        assert.ok(row.contrast >= 4.5, JSON.stringify(rows));
+        assert.equal(row.cell, 'table-cell');
+        assert.ok(row.gap < 1, JSON.stringify(rows));
+      }
+    });
+  }
   check('no page exceptions or renderer Error log', () => {
     const state = evaluate('({errors:window.__uiAuditErrors,logs:ui.logs.filter(x=>x.module==="Error"),unexpectedCalls:window.__uiAuditCalls})');
     assert.deepEqual(state.errors, []); assert.deepEqual(state.logs, []); assert.deepEqual(state.unexpectedCalls, []);

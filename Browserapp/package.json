@@ -173,6 +173,8 @@
     "selftest:rpastoreload": "node automation/rpa-store-load-selftest.js",
     "selftest:cleanupboundary": "node automation/engine-cleanup-boundary-selftest.js",
     "selftest:rendererasync": "node automation/renderer-async-state-selftest.js",
+    "selftest:sessioninventory": "node automation/session-inventory-selftest.js",
+    "selftest:windowactions": "node automation/window-actions-selftest.js",
     "selftest:coalesce": "node automation/coalesced-writer-selftest.js",
     "selftest:mediae2e": "node automation/media-devices-e2e-selftest.js",
     "selftest:surfacediff": "node automation/surface-integrity-e2e-selftest.js",

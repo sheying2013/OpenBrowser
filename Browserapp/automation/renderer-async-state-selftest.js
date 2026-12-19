@@ -403,8 +403,220 @@ try {
     assert.deepEqual(value.selected, ['s1', 's2']);
     assert.equal(value.rows, 2);
   });
+
+  check('queued session refresh waits for the new window and never publishes the stale selection', () => {
+    const value = evaluate(`(async () => {
+      window.__resetSessions();
+      const first = refreshSessions();
+      selectedSessions = new Set(['s1', 's2']);
+      let done = false;
+      const last = refreshSessions().then(() => { done = true; });
+      const burst = refreshSessions();
+      window.__deferred.shift().resolve([{ id: 's1', tabs: [] }]);
+      await new Promise(r => setTimeout(r, 0));
+      const mid = { done, pending: window.__deferred.length, selected: [...selectedSessions] };
+      window.__deferred.shift().resolve([{ id: 's2', tabs: [] }, { id: 's1', tabs: [] }]);
+      await Promise.all([first, last, burst]);
+      return { mid, done, rows: [...document.querySelectorAll('[data-session-select]')].map(el => el.dataset.sessionSelect) };
+    })()`);
+    assert.deepEqual(value, { mid: { done: false, pending: 1, selected: ['s1', 's2'] }, done: true, rows: ['s2', 's1'] });
+  });
+
+  // Use the test bridge again after the server-paging tests. Drive actual click handlers.
+  evaluate(`(() => {
+    window.__uiAuditCalls = [];
+    window.__emitSync = state => Promise.all(window.__uiAuditEventHandlers.map(fn => fn({ type: 'sync-state', ...state })));
+    window.__rows = Array.from({ length: 80 }, (_, i) => ({
+      id: 's' + i, profile: { id: 's' + i, number: i+1, tag: i === 0 ? '' : i === 1 ? 'all' : 'B' },
+      tabCount: 9, tabs: Array.from({ length: 6 }, (_, j) => ({ title: 'Tab ' + j, url: 'about:blank' }))
+    }));
+    window.__scans = 0; window.__writes = 0;
+    window.ops.syncSessions = async () => { window.__scans++; return structuredClone(window.__rows); };
+    window.ops.setSyncSelection = async selected => {
+      window.__writes++;
+      await window.__emitSync({ active: false, master: null, selected, reason: 'selection' });
+    };
+    selectedSessions = new Set();
+    return refreshSessions();
+  })()`);
+
+  check('80 windows: selection preserves focus, row and SVG identities; inactive tabs are lazy', () => {
+    const value = evaluate(`(async () => {
+      const before = ui.logs.length;
+      const row = $('#session-table tr');
+      const svg = row.querySelector('svg');
+      const input = row.querySelector('input');
+      input.focus();
+      // Measure only the writes caused by this real click, not earlier setup churn.
+      const writesBefore = window.__writes;
+      input.click();
+      await refreshSessions();
+      const focused = document.activeElement === input;
+      const clickWrites = window.__writes - writesBefore;
+      const lazy = $('#tab-inventory').childElementCount;
+      $('[data-console="tabs"]').click();
+      const tabs = $$('#tab-inventory span').length;
+      $('[data-console="window"]').click();
+      return { focused, same: row === $('#session-table tr') && svg === $('#session-table tr svg'),
+        lazy, tabs, count: row.cells[4].textContent, writes: clickWrites, logs: ui.logs.length - before };
+    })()`);
+    assert.deepEqual(value, { focused: true, same: true, lazy: 0, tabs: 6, count: '9', writes: 1, logs: 0 });
+  });
+
+  check('a refused edit while starting rolls back, but a late selection reply cannot undo a newer click', () => {
+    const value = evaluate(`(async () => {
+      const original = window.ops.setSyncSelection;
+      const pending = [];
+      window.ops.setSyncSelection = () => new Promise(resolve => pending.push(resolve));
+      const first = $('[data-session-select="s1"]');
+      const second = $('[data-session-select="s2"]');
+      try {
+        first.click(); second.click();
+        pending[0]({ selected: ['s0'] }); await Promise.resolve();
+        const newer = [...selectedSessions];
+        pending[1]({ selected: ['s0'] }); await Promise.resolve();
+        return [newer, [...selectedSessions], first.checked, second.checked];
+      } finally { window.ops.setSyncSelection = original; }
+    })()`);
+    assert.deepEqual(value, [['s0', 's1', 's2'], ['s0'], false, false]);
+  });
+
+  check('preview, tile and failed cascade never rescan the fleet; failed command preserves active button', () => {
+    const value = evaluate(`(async () => {
+      const calls = [];
+      const before = window.__scans;
+      window.ops.windowAction = async (ids, action) => {
+        calls.push([ids, action]);
+        return { success: action !== 'cascade', count: ids.length };
+      };
+      for (const selector of ['[data-show-window="s3"]','[data-window="tile"]','[data-window="cascade"]']) {
+        $(selector).click();
+        await new Promise(r => setTimeout(r, 0));
+      }
+      return { calls, scans: window.__scans - before, active: $('[data-window].active')?.dataset.window,
+        disabled: $$('[data-window]:disabled').length };
+    })()`);
+    assert.deepEqual(value, { calls: [[['s3'], 'preview'], [['s0'], 'tile'], [['s0'], 'cascade']], scans: 0, active: 'tile', disabled: 0 });
+  });
+
+  check('view switches preserve scrolling and keep commands accessible on long lists', () => {
+    cli('set', 'viewport', '1360', '840');
+    const value = evaluate(`(() => {
+      const scroller = $('.content > main');
+      const scans = window.__scans;
+      scroller.scrollTop = 850;
+      switchView('profiles');
+      const hiddenHeight = $('#view-sync').getBoundingClientRect().height;
+      const other = scroller.scrollTop;
+      switchView('sync');
+      const command = $('[data-window="tile"]').getBoundingClientRect();
+      const accessible = command.top >= scroller.getBoundingClientRect().top && command.bottom <= innerHeight;
+      return { hiddenHeight, other, top: scroller.scrollTop, scans: window.__scans - scans, accessible };
+    })()`);
+    assert.deepEqual(value, { hiddenHeight: 0, other: 0, top: 850, scans: 0, accessible: true });
+  });
+
+  check('narrow sync view scrolls its list independently without pushing the console below 80 rows', () => {
+    cli('set', 'viewport', '960', '700');
+    const value = evaluate(`(() => {
+      const table = $('.sync-table');
+      const command = $('[data-window="tile"]');
+      table.scrollTop = 800;
+      const before = command.getBoundingClientRect().top;
+      switchView('profiles'); switchView('sync');
+      return [table.scrollTop, before < innerHeight, before === command.getBoundingClientRect().top];
+    })()`);
+    assert.deepEqual(value, [800, true, true]);
+  });
+
+  check('active group cannot be extended from profiles and start/stop are mutually exclusive', () => {
+    const value = evaluate(`(async () => {
+      const state = { active: true, selected: ['s1','s0'], master: 's1' };
+      const isVisible = selector => $(selector).getClientRects().length > 0;
+      const before = ui.logs.length;
+      await window.__emitSync(state); await window.__emitSync(state);
+      const active = [isVisible('#start-sync'), isVisible('#stop-sync')];
+      switchView('profiles');
+      engineProfiles = [{ id: 'p1', running: true }]; renderProfiles();
+      const link = $('[data-action="select-sync"][data-id="p1"]');
+      link.click();
+      const ids = selectedSessionIds();
+      await window.__emitSync({ active: false, selected: state.selected, master: null });
+      const stopped = [isVisible('#start-sync'), isVisible('#stop-sync')];
+      return { active, stopped, ids, view: $('.view.active').id, logs: ui.logs.length - before };
+    })()`);
+    assert.deepEqual(value, { active: [false, true], stopped: [true, false], ids: ['s1', 's0'], view: 'view-sync', logs: 2 });
+  });
+
+  check('English ungrouped and literal all tag show exactly the selected rows', () => {
+    const value = evaluate(`(async () => {
+      window.OpenBrowserI18n.setPreference('en-US', { persist: false });
+      await refreshSessions();
+      const group = $('#sync-group');
+      const filter = label => {
+        group.value = [...group.options].find(opt => opt.textContent === label).value;
+        group.dispatchEvent(new Event('change', { bubbles: true }));
+        const shown = $$('[data-session-select]').map(el => el.dataset.sessionSelect);
+        const selected = [...selectedSessions];
+        $('#select-all-sessions').click();
+        return [shown, selected, selectedSessions.size];
+      };
+      const out = [filter('Ungrouped'), filter('all')];
+      window.OpenBrowserI18n.setPreference('zh-CN', { persist: false });
+      return out;
+    })()`);
+    assert.deepEqual(value, [[['s0'], ['s0'], 0], [['s1'], ['s1'], 0]]);
+  });
+
+  check('RPA can open directly and remembers its own tab without globals or page exceptions', () => {
+    const value = evaluate(`(async () => {
+      switchView('rpa');
+      const first = $('[data-rpa-panel]:not([hidden])').dataset.rpaPanel;
+      $('[data-rpa-tab="tasks"]').click();
+      switchView('sync'); switchView('rpa');
+      await new Promise(r => setTimeout(r, 0));
+      return [first, $('[data-rpa-panel]:not([hidden])').dataset.rpaPanel, window.__uiAuditErrors];
+    })()`);
+    assert.deepEqual(value, ['flows', 'tasks', []]);
+  });
+
+  check('log updates are lazy offscreen and retain at most 200 rows, newest first', () => {
+    const value = evaluate(`(() => {
+      switchView('logs'); $('#clear-logs').click(); switchView('sync');
+      ui.logs = Array.from({ length: 200 }, (_, i) => ({ time: '', module: 'Test', message: String(i) }));
+      log('Test', 'deferred');
+      const hidden = $$('#log-list .log-row').length;
+      switchView('logs');
+      const saved = $('#log-list .log-row');
+      log('Test', 'visible');
+      return [hidden, $$('#log-list .log-row').length, $('#log-list').children[1] === saved,
+        $('#log-list .log-row span:last-child').textContent, ui.logs.at(-1).message];
+    })()`);
+    assert.deepEqual(value, [0, 200, true, 'visible', '197']);
+  });
+
+  check('successful start/stop stays successful when refreshing the status fails', () => {
+    const value = evaluate(`(async () => {
+      switchView('profiles'); ui.logs = [];
+      ui.profiles = [normalizeProfileSettings({ id: 's8', number: 9, proxy: 'Direct' })];
+      engineProfiles = [];
+      let reads = 0;
+      window.ops.startProfile = async () => ({ browser: 'Test', port: 9000 });
+      window.ops.stopProfile = async () => ({});
+      window.ops.profileStatus = async () => { reads++; throw new Error('fixture status error'); };
+      const started = await startProfile('s8');
+      await stopProfile('s8');
+      return { started, reads, failed: startFailures.has('s8'),
+        errors: ui.logs.filter(l => l.module === 'Error').map(l => l.message) };
+    })()`);
+    assert.equal(value.started, true);
+    assert.equal(value.failed, false);
+    assert.equal(value.reads, 2);
+    assert.equal(value.errors.length, 2);
+    for (const message of value.errors) assert.match(message, /环境状态刷新失败.*fixture status error/);
+  });
 } finally {
-  try { cli('close', '--all'); } catch (_) {}
+  try { cli('close'); } catch (_) {}
   for (const item of results) {
     console.log((item.ok ? 'PASS ' : 'FAIL ') + item.name + (item.ok ? '' : ' :: ' + item.error));
   }

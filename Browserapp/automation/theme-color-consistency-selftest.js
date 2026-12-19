@@ -329,10 +329,8 @@ function audit(mode) {
       checks.n++;
       viewResults.push({ name, controls: controls.length, ok });
     } catch (error) {
-      const known = /currentRpaTab/.test(error.message);
-      if (known) stats.skipped.push('view/' + name + ' known RPA error: ' + error.message);
-      else failures.push({ name: 'view/' + name, error: error.message });
-      viewResults.push({ name, ok: false, error: error.message, skipped: known });
+      failures.push({ name: 'view/' + name, error: error.message });
+      viewResults.push({ name, ok: false, error: error.message });
     }
   });
   stats.views = viewResults; stats.viewControls = viewControls;

@@ -83,7 +83,8 @@ test('B3: switchView preserves and restores scroll position across view switches
   assert.ok(switchMatch, 'switchView function found');
   const body = switchMatch[1];
   assert.ok(body.includes('viewScrollPositions.set(currentActive'), 'saves scroll position of active view');
-  assert.ok(body.includes('window.scrollTo({ top: targetScroll'), 'restores scroll position of target view');
+  assert.ok(body.includes("document.querySelector('.content > main')") && body.includes('scroller.scrollTop'), 'saves from the desktop shell scroller');
+  assert.ok(body.includes('scroller.scrollTo({ top: targetScroll'), 'restores scroll position on the same scroller');
 });
 
 test('B4: loadedViews marks views as loaded upon successful render/pull', () => {

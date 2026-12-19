@@ -203,7 +203,7 @@ async function testFullscreenAndGeometrySync() {
   assert.ok(liveSyncSource.includes('if (!guardIsCurrent()) return;'), 'tab activation must re-check the guard after async mapping');
   assert.ok(liveSyncSource.includes('if (heavy && foreground)'), 'background tabs must not fan out zoom changes');
   assert.ok(rendererSource.includes('new ResizeObserver(scheduleShellLayoutReconcile)'), 'renderer must reconcile native window resize geometry');
-  assert.ok(rendererSource.includes('result ? button === windowButton : button === previous'), 'window action state must only commit after backend success');
+  assert.ok(rendererSource.includes('result?.success ? button === windowButton : button === previous'), 'window action state must only commit after explicit backend success');
   assert.ok(__test.fullscreenExpression({ active: true, selector: '#player', tag: 'video' }).includes('requestFullscreen'));
   assert.ok(__test.fullscreenExpression({ active: true, selector: '#player', tag: 'video' }).includes('webkitEnterFullscreen'));
   assert.ok(__test.fullscreenExpression({ active: true, selector: '#player', tag: 'video' }).includes('fullscreenEnabled'));

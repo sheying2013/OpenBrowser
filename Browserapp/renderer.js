@@ -1843,7 +1843,18 @@ async function confirmAction(options) {
   }
   return confirmUi(options);
 }
-function log(module, message) { ui.logs.unshift({ time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), module, message }); ui.logs = ui.logs.slice(0, 200); save(); renderLogs(); }
+let logsDirty = true;
+function log(module, message) {
+  const item = { time: new Date().toLocaleTimeString('zh-CN', { hour12: false }), module, message };
+  ui.logs.unshift(item);
+  if (ui.logs.length > 200) ui.logs.length = 200;
+  save();
+  if (!$('#view-logs')?.classList.contains('active')) { logsDirty = true; return; }
+  if (logsDirty || ui.logs.length === 1) return renderLogs();
+  const target = $('#log-list');
+  target.prepend(buildLogRow(item));
+  if (target.childElementCount > 200) target.lastElementChild.remove();
+}
 function isDirectProxy(value) {
   return !value || /^(direct|offline|none)$/i.test(String(value).trim());
 }
@@ -3080,10 +3091,11 @@ function renderProxyLibrarySelectors() {
 }
 
 function switchView(view) {
+  const scroller = document.querySelector('.content > main') || window;
+  const currentActive = document.querySelector('.view.active')?.id?.replace(/^view-/, '');
   try {
-    const currentActive = document.querySelector('.view.active')?.id?.replace(/^view-/, '');
-    if (currentActive) {
-      viewScrollPositions.set(currentActive, window.scrollY || document.documentElement.scrollTop || 0);
+    if (currentActive && currentActive !== view) {
+      viewScrollPositions.set(currentActive, scroller.scrollTop ?? window.scrollY ?? 0);
     }
     // Leaving the editor — or leaving while an editor load is still pending — ends the session.
     if (view !== 'profile-editor' && (currentActive === 'profile-editor' || editingProfileId)) {
@@ -3100,8 +3112,8 @@ function switchView(view) {
       return;
     }
     if (button.classList.contains('nav-child') && button.dataset.view === 'rpa') {
-      // child active state is refined in showRpaPanel
-      button.classList.toggle('active', view === 'rpa' && button.dataset.rpaTab === (currentRpaTab || 'flows'));
+      // showRpaPanel owns the current tab inside the RPA module.
+      if (view !== 'rpa') button.classList.remove('active');
       return;
     }
     button.classList.toggle('active', button.dataset.view === view);
@@ -3110,10 +3122,12 @@ function switchView(view) {
   const meta = viewMetaFor(view);
   $('#page-title').textContent = meta[0]; $('#page-subtitle').textContent = meta[1];
   if (view === 'sync') {
+    if (sessionRenderPending) renderSessions();
     if (!loadedViews.has('sync')) {
-      refreshSessions();
+      if (!__refreshSessionsInFlight) refreshSessions();
     }
   }
+  if (view === 'logs' && logsDirty) renderLogs();
   if (view === 'extensions') {
     if (!loadedViews.has('extensions')) {
       refreshExtensions();
@@ -3135,8 +3149,7 @@ function switchView(view) {
     }
   }
   if (view === 'rpa') {
-    const tab = arguments[1] || currentRpaTab || 'flows';
-    showRpaPanel(tab);
+    showRpaPanel(arguments[1]);
     if (!loadedViews.has('rpa')) {
       refreshRpaPage();
       loadedViews.add('rpa');
@@ -3152,12 +3165,10 @@ function switchView(view) {
     }
   }
 
-  try {
-    const targetScroll = viewScrollPositions.get(view);
-    if (typeof targetScroll === 'number') {
-      window.scrollTo({ top: targetScroll, behavior: 'instant' });
-    }
-  } catch (_) {}
+  if (currentActive !== view) {
+    const targetScroll = viewScrollPositions.get(view) ?? 0;
+    scroller.scrollTo({ top: targetScroll, behavior: 'instant' });
+  }
 }
 
 // ========== 分组管理 ==========
@@ -3326,14 +3337,6 @@ async function assignSelectedToGroup(groupId) {
   toast(tx(`已将 ${ids.length} 个环境移到「${gid ? groupNameOf({ groupId: gid }) : '未分组'}」`));
   log('Group', `批量移动 ${ids.length} 个环境 → ${gid || '未分组'}`);
 }
-
-// allow nav buttons to pass rpa tab via dataset
-document.addEventListener('click', (event) => {
-  const nav = event.target.closest('[data-view="rpa"][data-rpa-tab]');
-  if (!nav) return;
-  // switchView will be called by existing nav handler; stash tab
-  currentRpaTab = nav.dataset.rpaTab || 'flows';
-}, true);
 
 
 function renderProxies() {
@@ -4348,11 +4351,22 @@ function visibleProfilePageIds() {
   return (pageData.items || []).map((profile) => profile.id);
 }
 
-async function refreshStatus() {
-  invalidateViewCache(['sync', 'profiles']);
-  engineProfiles = await window.ops.profileStatus(); mergeEngineExitState(engineProfiles);
-  renderProfiles();
-  if (typeof window.ops?.queryProfiles === 'function' && !window.__uiAuditCalls) requestProfilesPage();
+let statusRevision = 0;
+async function refreshStatus({ scheduled = false } = {}) {
+  clearTimeout(__statusRefreshTimer);
+  __statusRefreshTimer = 0;
+  const revision = ++statusRevision;
+  const profiles = await window.ops.profileStatus();
+  if (revision !== statusRevision) return;
+  engineProfiles = profiles;
+  mergeEngineExitState(engineProfiles);
+  if (scheduled) scheduleRenderProfiles();
+  else {
+    invalidateViewCache(['sync', 'profiles']);
+    renderProfiles();
+    if (typeof window.ops?.queryProfiles === 'function' && !window.__uiAuditCalls) requestProfilesPage();
+  }
+  if (document.querySelector('#view-proxies.view.active')) scheduleProxySearchRender();
 }
 
 // --- Render/IPC coalescing (perf) --------------------------------------------------
@@ -4365,7 +4379,11 @@ async function refreshStatus() {
 let __rafPending = 0;
 function scheduleRenderProfiles() {
   if (__rafPending) return;
-  __rafPending = requestAnimationFrame(() => { __rafPending = 0; renderProfiles(); });
+  __rafPending = requestAnimationFrame(() => {
+    __rafPending = 0;
+    if ($('#view-profiles').classList.contains('active')) renderProfiles();
+    else invalidateViewCache('profiles');
+  });
 }
 function resetProfileTableScroll() {
   const card = document.querySelector('#view-profiles .table-card');
@@ -4396,17 +4414,13 @@ function scheduleProxySearchRender() {
 let __statusRefreshTimer = 0;
 function scheduleStatusRefresh() {
   if (__statusRefreshTimer) return;
-  __statusRefreshTimer = setTimeout(async () => {
-    __statusRefreshTimer = 0;
-    try { engineProfiles = await window.ops.profileStatus(); mergeEngineExitState(engineProfiles); } catch (_) {}
-    scheduleRenderProfiles();
-    // The proxy library shows which windows are using each proxy, so a start/stop has to refresh
-    // that view too while it is on screen.
-    if (document.querySelector('#view-proxies.view.active')) scheduleProxySearchRender();
+  __statusRefreshTimer = setTimeout(() => {
+    refreshStatus({ scheduled: true }).catch(() => scheduleRenderProfiles());
   }, 120);
 }
 let __sessionRefreshTimer = 0;
 function scheduleSessionRefresh() {
+  if (__refreshSessionsInFlight) { __refreshSessionsQueued = true; return; }
   if (__sessionRefreshTimer) return;
   __sessionRefreshTimer = setTimeout(() => {
     __sessionRefreshTimer = 0;
@@ -4461,22 +4475,34 @@ async function startProfile(id) {
     setStartingProgress(id, { phase: 'ready', percent: 100, message: t('status.startPhase.ready') });
     log('Browser', `${displayProfileNumber(profile)} 已启动 · ${result.browser} · CDP ${result.port || 'pending'}`);
     toast(tx(`${displayProfileNumber(profile)} 已启动`), { tone: 'success' });
-    await refreshStatus();
-    await refreshSessions();
     return true;
   } catch (error) {
     notifyStartFailure(id, error, error?.stage);
     return false;
   } finally {
     clearStartingProgress(id);
-    await refreshStatus();
+    await refreshAfterWindowChange();
+  }
+}
+
+async function refreshAfterWindowChange() {
+  // Tab enumeration can take seconds on an unrelated window; don't block the next command.
+  scheduleSessionRefresh();
+  try { await refreshStatus(); }
+  catch (error) {
+    log('Error', `环境状态刷新失败：${ipcErrorMessage(error)}`);
+    scheduleRenderProfiles();
+    scheduleStatusRefresh();
   }
 }
 
 async function stopProfile(id) {
   invalidateViewCache(['sync', 'profiles']);
-  try { await window.ops.stopProfile(id); const profile = ui.profiles.find((item) => item.id === id); log('Browser', `${profile?.name || id} 已停止`); await refreshStatus(); await refreshSessions(); }
-  catch (error) { log('Error', error.message); toast(tx(`停止失败：${error.message}`)); }
+  try { await window.ops.stopProfile(id); }
+  catch (error) { log('Error', error.message); toast(tx(`停止失败：${error.message}`)); return; }
+  const profile = ui.profiles.find((item) => item.id === id);
+  log('Browser', `${profile?.name || id} 已停止`);
+  await refreshAfterWindowChange();
 }
 
 async function checkProfileProxy(id) {
@@ -4741,43 +4767,126 @@ function orderedSelectedSessionIds() {
   return preferredMasterId ? [preferredMasterId, ...ids.filter((id) => id !== preferredMasterId)] : ids;
 }
 
+function syncGroupKey(item) {
+  return item.profile?.tag ? `tag:${item.profile.tag}` : 'ungrouped';
+}
+
+function visibleSessions() {
+  const key = $('#sync-group').value || 'all';
+  return key === 'all' ? sessions : sessions.filter((item) => syncGroupKey(item) === key);
+}
+
 function populateSyncGroups() {
-  const select = $('#sync-group'); const current = select.value || 'all'; const groups = [...new Set(sessions.map((item) => String(item.profile?.tag || '未分组')))].sort();
-  select.replaceChildren(); const all = document.createElement('option'); all.value = 'all'; all.textContent = tx('全部分组'); select.append(all);
-  for (const group of groups) { const option = document.createElement('option'); option.value = group; option.textContent = group; select.append(option); }
-  select.value = [...select.options].some((option) => option.value === current) ? current : 'all';
+  const select = $('#sync-group');
+  const current = select.value;
+  const groups = [...new Set(sessions.map(syncGroupKey))].sort();
+  const choices = [['all', t('groups.allGroups')], ...groups.map((key) =>
+    [key, key === 'ungrouped' ? t('groups.ungrouped') : key.slice(4)])];
+  if (select.options.length === choices.length && choices.every(([key, label], i) =>
+    select.options[i].value === key && select.options[i].textContent === label)) return;
+  select.replaceChildren(...choices.map(([key, label]) => new Option(label, key)));
+  select.value = groups.includes(current) ? current : 'all';
+}
+
+let sessionRenderPending = false;
+const sessionRows = new Map();
+function buildSessionRow(id) {
+  const row = document.createElement('tr');
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.dataset.sessionSelect = id;
+  const select = document.createElement('td');
+  select.append(checkbox);
+  const number = document.createElement('td');
+  const name = document.createElement('td');
+  const browser = document.createElement('td');
+  const count = document.createElement('td');
+  const status = document.createElement('td');
+  const role = element('span', 'sync-role');
+  status.append(role);
+  const actionCell = document.createElement('td');
+  const actions = element('div', 'sync-actions');
+  const master = element('button', 'sync-show');
+  master.dataset.masterSelect = id;
+  const show = element('button', 'sync-show');
+  show.dataset.showWindow = id;
+  actions.append(master, show);
+  actionCell.append(actions);
+  row.append(select, number, name, browser, count, status, actionCell);
+  return { row, checkbox, number, name, browser, count, role, master, show };
 }
 
 function renderSessions() {
-  populateSyncGroups(); const group = $('#sync-group').value || 'all'; const visible = group === 'all' ? sessions : sessions.filter((item) => String(item.profile?.tag || t('groups.ungrouped')) === group);
-  const table = $('#session-table'); table.replaceChildren();
+  if (!$('#view-sync').classList.contains('active')) { sessionRenderPending = true; return; }
+  sessionRenderPending = false;
+  populateSyncGroups();
+  const visible = visibleSessions();
+  const table = $('#session-table');
+  const remaining = new Set(sessionRows.keys());
+  const light = isCurrentThemeLight();
+  const locale = document.documentElement.lang;
+  let next = table.firstElementChild;
   for (const value of visible) {
-    const selected = selectedSessions.has(value.id);
-    const role = syncState.active && syncState.master === value.id ? t('tag.master') : syncState.active && syncState.selected.includes(value.id) ? t('tag.workgroup') : selected && preferredMasterId === value.id ? t('tag.master') : selected ? t('action.use') : t('status.stopped');
-    const row = document.createElement('tr');
-    if (selected) row.classList.add('selected-row');
-    if ((syncState.active && syncState.master === value.id) || (!syncState.active && preferredMasterId === value.id && selected)) row.classList.add('master-row');
-    const selectCell = document.createElement('td'); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = selected; checkbox.disabled = syncState.active; checkbox.dataset.sessionSelect = value.id; selectCell.append(checkbox);
-    const statusCell = document.createElement('td'); statusCell.append(element('span', 'sync-role', role));
-    const actionCell = document.createElement('td'); actionCell.className = 'sync-actions';
-    const master = element('button', 'sync-show', preferredMasterId === value.id ? t('tag.master') : t('action.use')); master.dataset.masterSelect = value.id; master.disabled = syncState.active || !selected;
-    const show = element('button', 'sync-show', t('action.preview')); show.dataset.showWindow = value.id; actionCell.append(master, show);
-    const profile = value.profile || { id: value.id, number: value.id };
+    const id = value.id;
+    const profile = value.profile || { id };
     const number = displayProfileNumber(profile);
-    const idCell = document.createElement('td');
-    idCell.append(buildEnvBadge(profile, UI_MARK_SIZE));
-    const nameCell = document.createElement('td');
-    nameCell.append(element('strong', '', (profile.title && String(profile.title) !== String(number)) ? profile.title : (t('profiles.envName', { n: number }))));
-    const browserCell = document.createElement('td');
-    browserCell.append(buildEnvBrowserCell(profile));
-    row.append(selectCell, idCell, nameCell, browserCell, element('td', '', String(value.tabs.length)), statusCell, actionCell); table.append(row);
+    const title = profile.title && String(profile.title) !== number ? profile.title : t('profiles.envName', { n: number });
+    const cells = sessionRows.get(id) || buildSessionRow(id);
+    sessionRows.set(id, cells);
+    remaining.delete(id);
+    // Selection changes don't invalidate SVGs. Theme, locale and kernel changes do.
+    const identity = JSON.stringify([number, title, profile.browser, profile.kernelVersion, installedKernelVersion, light, locale]);
+    if (cells.identity !== identity) {
+      cells.identity = identity;
+      cells.number.replaceChildren(buildEnvBadge(profile, UI_MARK_SIZE));
+      cells.name.replaceChildren(element('strong', '', title));
+      cells.browser.replaceChildren(buildEnvBrowserCell(profile));
+      cells.show.textContent = t('action.preview');
+      cells.checkbox.setAttribute('aria-label', title);
+    }
+    const count = String(value.tabCount ?? value.tabs.length);
+    if (cells.count.textContent !== count) cells.count.textContent = count;
+    if (cells.row !== next) table.insertBefore(cells.row, next);
+    next = cells.row.nextElementSibling;
+  }
+  for (const id of remaining) {
+    sessionRows.get(id).row.remove();
+    sessionRows.delete(id);
   }
   $('#session-empty').style.display = visible.length ? 'none' : 'block';
-  $('#selected-count').textContent = t('profiles.selected', { n: selectedSessions.size });
-  $('#sync-selected').textContent = t('profiles.selected', { n: selectedSessions.size });
-  const allBox = $('#select-all-sessions'); allBox.checked = visible.length > 0 && visible.every((item) => selectedSessions.has(item.id)); allBox.indeterminate = visible.some((item) => selectedSessions.has(item.id)) && !allBox.checked;
-  renderSyncState(); renderTabInventory();
-  afterUiRender(document.getElementById('view-sync') || document);
+  renderSessionSelection();
+}
+
+function renderSessionSelection() {
+  if (!$('#view-sync').classList.contains('active')) { sessionRenderPending = true; return; }
+  const master = syncState.active ? syncState.master : preferredMasterId;
+  const masterLabel = t('tag.master');
+  const memberLabel = t('tag.workgroup');
+  const unselectedLabel = tx('未选择');
+  const setMasterLabel = tx('设为主控');
+  let checked = 0;
+  for (const [id, cells] of sessionRows) {
+    const selected = selectedSessions.has(id);
+    const isMaster = selected && master === id;
+    if (selected) checked++;
+    const role = isMaster ? masterLabel : selected ? memberLabel : unselectedLabel;
+    const action = isMaster ? masterLabel : setMasterLabel;
+    cells.row.classList.toggle('selected-row', selected);
+    cells.row.classList.toggle('master-row', isMaster);
+    if (cells.checkbox.checked !== selected) cells.checkbox.checked = selected;
+    if (cells.checkbox.disabled !== syncState.active) cells.checkbox.disabled = syncState.active;
+    if (cells.role.textContent !== role) cells.role.textContent = role;
+    if (cells.master.textContent !== action) cells.master.textContent = action;
+    if (cells.master.disabled !== (syncState.active || !selected)) cells.master.disabled = syncState.active || !selected;
+  }
+  const label = t('profiles.selected', { n: selectedSessions.size });
+  $('#selected-count').textContent = label;
+  $('#sync-selected').textContent = label;
+  const allBox = $('#select-all-sessions');
+  allBox.checked = checked > 0 && checked === sessionRows.size;
+  allBox.indeterminate = checked > 0 && !allBox.checked;
+  renderSyncState();
+  renderTabInventory();
 }
 
 function renderSyncState() {
@@ -4794,38 +4903,80 @@ function renderSyncState() {
 }
 
 function pushSyncSelection() {
-  if (syncState.active) return renderSyncState();
-  const ids = orderedSelectedSessionIds(); syncState.selected = ids;
-  window.ops.setSyncSelection(ids).catch((error) => log('Error', error.message));
-  renderSyncState();
+  if (syncState.active) return;
+  const ids = orderedSelectedSessionIds();
+  const previous = syncState.selected || [];
+  if (ids.length === previous.length && ids.every((id, i) => id === previous[i])) return;
+  syncState.selected = ids;
+  const restoreSelection = (selected) => {
+    if (syncState.selected !== ids || syncState.active) return;
+    syncState.selected = selected;
+    selectedSessions = new Set(selected);
+    preferredMasterId = selected[0] || null;
+    renderSessionSelection();
+  };
+  window.ops.setSyncSelection(ids).then((snapshot) => {
+    // The host refuses edits while a sync start is pending. Only reconcile the
+    // latest edit; an older reply must never undo a subsequent click.
+    const accepted = snapshot?.selected;
+    if (Array.isArray(accepted) && (accepted.length !== ids.length || accepted.some((id, i) => id !== ids[i]))) {
+      restoreSelection(accepted);
+    }
+  }).catch((error) => {
+    restoreSelection(previous);
+    log('Error', error.message);
+  });
 }
 
 function renderTabInventory() {
-  const target = $('#tab-inventory'); target.replaceChildren();
-  for (const value of sessions.filter((item) => selectedSessions.has(item.id))) { const group = element('div', 'tab-group'); group.append(element('strong', '', `${t('profiles.envName', { n: displayProfileNumber(value.profile || { id: value.id }) })} · ${value.tabs.length} ${t('common.tabs')}`)); for (const tab of value.tabs.slice(0, 6)) group.append(element('span', '', `${tab.title || 'Untitled'} — ${tab.url}`)); target.append(group); }
+  if (!$('#console-tabs').classList.contains('active') || !$('#view-sync').classList.contains('active')) return;
+  const fragment = document.createDocumentFragment();
+  for (const value of sessions) {
+    if (!selectedSessions.has(value.id)) continue;
+    const group = element('div', 'tab-group');
+    const name = t('profiles.envName', { n: displayProfileNumber(value.profile || { id: value.id }) });
+    group.append(element('strong', '', `${name} · ${value.tabCount ?? value.tabs.length} ${t('common.tabs')}`));
+    for (const tab of value.tabs.slice(0, 6)) group.append(element('span', '', `${tab.title || 'Untitled'} — ${tab.url}`));
+    fragment.append(group);
+  }
+  $('#tab-inventory').replaceChildren(fragment);
 }
 
 let __refreshSessionsInFlight = null;
 let __refreshSessionsQueued = false;
-async function refreshSessions() {
-  if (__refreshSessionsInFlight) { __refreshSessionsQueued = true; return __refreshSessionsInFlight; }
-  __refreshSessionsInFlight = (async () => {
-    try {
-      sessions = await window.ops.syncSessions(); const live = new Set(sessions.map((item) => item.id));
-      // Selection choices made while the IPC was pending win over a pre-await snapshot.
-      if (syncState.active) selectedSessions = new Set((syncState.selected || []).filter((id) => live.has(id)));
-      else if (!sessionsInitialized) selectedSessions = new Set(sessions.map((item) => item.id));
-      else selectedSessions = new Set([...selectedSessions].filter((id) => live.has(id)));
-      sessionsInitialized = true; if (!selectedSessions.has(preferredMasterId)) preferredMasterId = orderedSelectedSessionIds()[0] || null;
-      if (!syncState.active) pushSyncSelection(); renderSessions();
-      loadedViews.add('sync');
-    } catch (error) { log('CDP', error.message); }
-    finally {
-      __refreshSessionsInFlight = null;
-      if (__refreshSessionsQueued) { __refreshSessionsQueued = false; refreshSessions(); }
-    }
-  })();
+function refreshSessions() {
+  clearTimeout(__sessionRefreshTimer);
+  __sessionRefreshTimer = 0;
+  if (__refreshSessionsInFlight) {
+    __refreshSessionsQueued = true;
+    return __refreshSessionsInFlight;
+  }
+  __refreshSessionsInFlight = drainSessionRefreshes();
   return __refreshSessionsInFlight;
+}
+
+async function drainSessionRefreshes() {
+  try {
+    do {
+      __refreshSessionsQueued = false;
+      let next;
+      try { next = await window.ops.syncSessions(); }
+      catch (error) { log('CDP', error.message); continue; }
+      // Don't prune a newly selected window using a snapshot taken before it opened.
+      if (__refreshSessionsQueued) continue;
+      sessions = next;
+      const live = new Set(sessions.map((item) => item.id));
+      if (syncState.active) selectedSessions = new Set(syncState.selected || []);
+      else if (!sessionsInitialized && !selectedSessions.size) selectedSessions = live;
+      else selectedSessions = new Set([...selectedSessions].filter((id) => live.has(id)));
+      sessionsInitialized = true;
+      if (!selectedSessions.has(preferredMasterId)) preferredMasterId = orderedSelectedSessionIds()[0] || null;
+      pushSyncSelection();
+      renderSessions();
+      loadedViews.add('sync');
+    } while (__refreshSessionsQueued);
+  } catch (error) { log('CDP', error.message); }
+  finally { __refreshSessionsInFlight = null; }
 }
 function selectedSessionIds(minimum = 1) { const ids = orderedSelectedSessionIds(); if (ids.length < minimum) throw new Error(`请至少选择 ${minimum} 个运行环境`); return ids; }
 function specifiedTextItems(value) {
@@ -5017,32 +5168,33 @@ function installBatchAddNetworkMode() {
 installBatchAddNetworkMode();
 renderSpecifiedTextGroups();
 
-async function runSyncAction(label, action) {
+async function runSyncAction(label, action, { refresh = true } = {}) {
   try {
-    const result = await action(); log('Sync', label + ' · ' + JSON.stringify(result));
+    const result = await action();
+    if (result?.superseded) return null;
+    log('Sync', label + ' · ' + JSON.stringify(result));
     if (result?.success === false) {
       const failures = Array.isArray(result.failures) ? result.failures : [];
       const failed = failures.map((item) => specifiedTextFailureLabel(item.id)).join('、');
       toast(label + '仅完成 ' + (result.profiles?.length || 0) + ' 个环境' + (failed ? '；失败环境：' + failed : ''));
-      await refreshSessions(); return result;
-    }
-    toast(label + '完成'); await refreshSessions(); return result;
+    } else toast(label + '完成');
+    if (refresh) await refreshSessions();
+    return result;
   }
   catch (error) { log('Error', error.message); toast(error.message); return null; }
 }
 
+function buildLogRow(item) {
+  const row = element('div', 'log-row');
+  row.append(element('span', '', item.time), element('span', '', item.module), element('span', '', item.message));
+  return row;
+}
+
 function renderLogs() {
   const target = $('#log-list');
-  target.replaceChildren();
-  if (!ui.logs.length) {
-    target.append(element('div', 'log-empty', tx('暂无操作记录')));
-    return;
-  }
-  for (const item of ui.logs) {
-    const row = element('div', 'log-row');
-    row.append(element('span', '', item.time), element('span', '', item.module), element('span', '', item.message));
-    target.append(row);
-  }
+  if (ui.logs.length) target.replaceChildren(...ui.logs.map(buildLogRow));
+  else target.replaceChildren(element('div', 'log-empty', tx('暂无操作记录')));
+  logsDirty = false;
 }
 
 function themePopoverViewport() {
@@ -5198,7 +5350,7 @@ document.addEventListener('click', async (event) => {
   } else if (!event.target.closest('#theme-picker') && !event.target.closest('#theme-popover')) {
     setThemePopoverOpen(false);
   }
-  const nav = event.target.closest('[data-view]'); if (nav) switchView(nav.dataset.view);
+  const nav = event.target.closest('[data-view]'); if (nav) switchView(nav.dataset.view, nav.dataset.rpaTab);
   const action = event.target.closest('[data-action]');
   if (action?.dataset.action === 'start') startProfile(action.dataset.id);
   if (action?.dataset.action === 'stop') stopProfile(action.dataset.id);
@@ -5206,7 +5358,18 @@ document.addEventListener('click', async (event) => {
   if (action?.dataset.action === 'clone') cloneProfile(action.dataset.id);
   if (action?.dataset.action === 'restore') restoreProfile(action.dataset.id);
   if (action?.dataset.action === 'purge') purgeProfile(action.dataset.id);
-  if (action?.dataset.action === 'select-sync') { selectedSessions.add(action.dataset.id); pushSyncSelection(); switchView('sync'); }
+  if (action?.dataset.action === 'select-sync') {
+    if (!syncState.active) {
+      selectedSessions.add(action.dataset.id);
+      pushSyncSelection();
+      sessionRenderPending = true;
+      if (!sessions.some((item) => item.id === action.dataset.id)) {
+        invalidateViewCache('sync');
+        if (__refreshSessionsInFlight) __refreshSessionsQueued = true;
+      }
+    }
+    switchView('sync');
+  }
   if (action?.dataset.action === 'cookie-robot') openCookieRobotModal(action.dataset.id);
 
   const assign = event.target.closest('[data-extension-assign]'); if (assign) openAssign(assign.dataset.extensionAssign);
@@ -5218,14 +5381,24 @@ document.addEventListener('click', async (event) => {
     const buttons = $$('[data-window]');
     const previous = buttons.find((button) => button.classList.contains('active')) || null;
     buttons.forEach((button) => { button.disabled = true; });
-    const result = await runSyncAction('窗口操作', () => window.ops.windowAction(selectedSessionIds(), action));
+    const result = await runSyncAction('窗口操作', () => window.ops.windowAction(selectedSessionIds(), action), { refresh: false });
     buttons.forEach((button) => { button.disabled = false; });
-    buttons.forEach((button) => button.classList.toggle('active', result ? button === windowButton : button === previous));
+    buttons.forEach((button) => button.classList.toggle('active', result?.success ? button === windowButton : button === previous));
   }
-  const masterSelect = event.target.closest('[data-master-select]'); if (masterSelect && !syncState.active && selectedSessions.has(masterSelect.dataset.masterSelect)) { preferredMasterId = masterSelect.dataset.masterSelect; pushSyncSelection(); renderSessions(); }
-  const showWindow = event.target.closest('[data-show-window]'); if (showWindow) runSyncAction('\u663e\u793a\u7a97\u53e3', () => window.ops.windowAction([showWindow.dataset.showWindow], 'normal'));
+  const masterSelect = event.target.closest('[data-master-select]');
+  if (masterSelect && !syncState.active && selectedSessions.has(masterSelect.dataset.masterSelect)) {
+    preferredMasterId = masterSelect.dataset.masterSelect;
+    pushSyncSelection();
+    renderSessionSelection();
+  }
+  const showWindow = event.target.closest('[data-show-window]'); if (showWindow) runSyncAction('\u663e\u793a\u7a97\u53e3', () => window.ops.windowAction([showWindow.dataset.showWindow], 'preview'), { refresh: false });
   const proxyCheck = event.target.closest('[data-proxy-check]'); if (proxyCheck) checkProfileProxy(proxyCheck.dataset.proxyCheck);
-  const consoleButton = event.target.closest('[data-console]'); if (consoleButton) { $$('.console-tabs button').forEach((button) => button.classList.toggle('active', button === consoleButton)); $$('.console-panel').forEach((panel) => panel.classList.toggle('active', panel.id === `console-${consoleButton.dataset.console}`)); }
+  const consoleButton = event.target.closest('[data-console]');
+  if (consoleButton) {
+    $$('.console-tabs button').forEach((button) => button.classList.toggle('active', button === consoleButton));
+    $$('.console-panel').forEach((panel) => panel.classList.toggle('active', panel.id === `console-${consoleButton.dataset.console}`));
+    if (consoleButton.dataset.console === 'tabs') renderTabInventory();
+  }
 });
 
 document.addEventListener('focusin', (event) => {
@@ -5338,12 +5511,33 @@ document.addEventListener('change', async (event) => {
     catch (error) { input.checked = !input.checked; toast(error.message); } finally { input.disabled = false; }
   }
   if (event.target.dataset.profileSelect) { event.target.checked ? selectedProfiles.add(event.target.dataset.profileSelect) : selectedProfiles.delete(event.target.dataset.profileSelect); updateProfileSelectionUi(); }
-  if (event.target.dataset.sessionSelect && !syncState.active) { event.target.checked ? selectedSessions.add(event.target.dataset.sessionSelect) : selectedSessions.delete(event.target.dataset.sessionSelect); if (!selectedSessions.has(preferredMasterId)) preferredMasterId = [...selectedSessions][0] || null; pushSyncSelection(); renderSessions(); }
+  if (event.target.dataset.sessionSelect && !syncState.active) {
+    const id = event.target.dataset.sessionSelect;
+    if (event.target.checked) selectedSessions.add(id);
+    else selectedSessions.delete(id);
+    pushSyncSelection();
+    renderSessionSelection();
+  }
 });
 
 $('#select-all-profiles').addEventListener('change', (event) => { for (const id of visibleProfilePageIds()) event.target.checked ? selectedProfiles.add(id) : selectedProfiles.delete(id); renderProfiles(); });
-$('#select-all-sessions').addEventListener('change', (event) => { if (syncState.active) return; const group = $('#sync-group').value || 'all'; const visible = group === 'all' ? sessions : sessions.filter((item) => String(item.profile?.tag || '未分组') === group); for (const item of visible) event.target.checked ? selectedSessions.add(item.id) : selectedSessions.delete(item.id); if (!selectedSessions.has(preferredMasterId)) preferredMasterId = [...selectedSessions][0] || null; pushSyncSelection(); renderSessions(); });
-$('#sync-group').addEventListener('change', () => { if (syncState.active) return; const group = $('#sync-group').value || 'all'; const values = group === 'all' ? sessions : sessions.filter((item) => String(item.profile?.tag || '未分组') === group); selectedSessions = new Set(values.map((item) => item.id)); preferredMasterId = values[0]?.id || null; pushSyncSelection(); renderSessions(); });
+$('#select-all-sessions').addEventListener('change', (event) => {
+  if (syncState.active) return;
+  for (const { id } of visibleSessions()) {
+    if (event.target.checked) selectedSessions.add(id);
+    else selectedSessions.delete(id);
+  }
+  pushSyncSelection();
+  renderSessionSelection();
+});
+$('#sync-group').addEventListener('change', () => {
+  if (syncState.active) return;
+  const values = visibleSessions();
+  selectedSessions = new Set(values.map((item) => item.id));
+  preferredMasterId = values[0]?.id || null;
+  pushSyncSelection();
+  renderSessions();
+});
 $('#profile-search').addEventListener('input', scheduleProfileSearchRender);
 $('#profile-search').addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || !event.target.value) return;
@@ -7366,10 +7560,19 @@ window.ops.onEvent(async (value) => {
     else if (value.action === 'specified-text' && specifiedTextGroups[0]) sendSpecifiedTextGroup(specifiedTextGroups[0].id);
   }
   if (value.type === 'sync-state') {
-    syncState = { active: value.active, master: value.master, selected: value.selected || [] };
-    if (value.active) { preferredMasterId = value.master; selectedSessions = new Set(value.selected || []); syncHealth.recovering = false; }
+    const wasActive = syncState.active;
+    const selected = value.selected || [];
+    // An idle selection echo can arrive after the next click. It is already applied locally.
+    if (!wasActive && !value.active && value.reason === 'selection') return;
+    if (!syncHealth.recovering && wasActive === value.active && syncState.master === value.master &&
+        selected.length === syncState.selected.length && selected.every((id, i) => id === syncState.selected[i])) return;
+    syncState = { active: value.active, master: value.master, selected };
+    selectedSessions = new Set(selected);
+    preferredMasterId = value.master || selected[0] || null;
+    if (value.active) syncHealth.recovering = false;
     else syncHealth = { queueDepth: 0, coalesced: 0, dropped: 0, lastLatencyMs: 0, recovering: false };
-    renderSessions(); log('Sync', value.active ? '同步已启动' : '同步已停止');
+    renderSessionSelection();
+    if (wasActive !== value.active) log('Sync', value.active ? '同步已启动' : '同步已停止');
   }
   if (value.type === 'sync-health') {
     syncHealth = { ...syncHealth, ...value, recovering: false };
@@ -7518,7 +7721,9 @@ async function initialize() {
       });
     });
   }
-  syncState = await window.ops.getSyncState(); preferredMasterId = syncState.master || null; if (syncState.active) selectedSessions = new Set(syncState.selected || []);
+  syncState = await window.ops.getSyncState();
+  preferredMasterId = syncState.master || syncState.selected?.[0] || null;
+  selectedSessions = new Set(syncState.selected || []);
   await applySyncSettings(syncSettings); fillSyncSettingsForm();
   ui.profiles = ui.profiles.map((item) => ({ ...item, browser: 'Google Chrome' }));
   await refreshProxies().catch(() => {});
@@ -7568,9 +7773,9 @@ async function initialize() {
   } else {
     engineProfiles = await window.ops.syncProfiles(ui.profiles);
   }
-  await refreshExtensions(); await refreshSessions();
+  await refreshExtensions();
+  refreshSessions();
   invalidateAndRefreshProfiles({ resetScroll: true });
-  renderLogs();
   log('System', readyBrowserLog(info));
   switchView(document.querySelector('.view.active')?.id?.replace(/^view-/, '') || 'profiles');
 }
@@ -7787,28 +7992,15 @@ window.syncThemedSelects = syncThemedSelects;
 const _switchViewKernel = switchView;
 switchView = function(view) {
   _switchViewKernel.apply(this, arguments);
-  // Re-translate only the view that was activated. Static copy lives inside its
-  // view, so a document-wide scan is unnecessary and becomes visible on large lists.
-  try {
-    const root = document.getElementById('view-' + view) || document;
-    afterUiRender(root);
-  } catch (_) {}
+  // Static labels are translated at startup and on locale changes. Both large tables
+  // translate new cells as they render; don't walk every SVG and tab on a cache hit.
+  if (view !== 'profiles' && view !== 'sync') afterUiRender(document.getElementById('view-' + view));
   if (view === 'system') {
     refreshLocaleChrome();
     try { refreshKernelPanel?.(); } catch (_) {}
     try { refreshApiMcpPage?.().catch(() => setLocalApiStatus?.(false)); } catch (_) {}
     try { refreshCloudPanel?.().catch(() => {}); } catch (_) {}
     updateLocalApiEndpointDisplay();
-  }
-  if (view === 'api-mcp') {
-    if (!loadedViews.has('api-mcp')) {
-      try { refreshApiMcpPage?.().catch(() => {}); } catch (_) {}
-      loadedViews.add('api-mcp');
-    }
-    afterUiRender(document.getElementById('view-api-mcp') || document);
-  }
-  if (view === 'rpa-guide') {
-    afterUiRender(document.getElementById('view-rpa-guide') || document);
   }
 };
 
